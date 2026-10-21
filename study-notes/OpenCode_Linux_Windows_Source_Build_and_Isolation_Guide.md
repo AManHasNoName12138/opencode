@@ -1,6 +1,6 @@
 # OpenCode Linux / Windows 源码构建、独立安装与并存手册
 
-> 更新：2026-10-13。仅讨论当前 V2 架构的 CLI/TUI、Linux 和原生 Windows。
+> 更新：2026-10-22。仅讨论当前 V2 架构的 CLI/TUI、Linux 和原生 Windows。
 >
 > Linux 已通过 `curl -fsSL https://opencode.ai/v2/install | bash` 安装官方版；Windows 已下载并解压 [opencode-windows-x64.zip（2.0.6）](https://opencode.ai/files/bin/2.0.6/opencode-windows-x64.zip)。本文保留这两份安装，另外构建、安装源码开发版。
 >
@@ -52,7 +52,7 @@
 
 [version.ts][S4] 将 `channel === "local"` 视为本地构建；[updater.ts][S5] 的自动更新检查会跳过它。启动器另设 `OPENCODE_DISABLE_AUTOUPDATE=1`，并在开发配置中写入 `"update": "disable"`。
 
-**手工 `upgrade`/`update --method ...` 是另一条命令路径，不能仅凭 local channel 假定绝不会执行安装。** 启动器拦截直接调用 `upgrade`、`update`、`uninstall`；源码开发版更新统一重新构建并切换版本目录。不要绕过启动器调用这些命令。[升级处理器][S6]
+**手工 `upgrade`/`update --method ...` 是另一条命令路径，不能仅凭 local channel 假定绝不会执行安装。** 启动器只在首个参数为 `upgrade`、`update`、`uninstall` 时拦截，用于防止常见误操作；它不是完整的 CLI 参数解析器。不要通过前置全局参数（如 `--log-level none upgrade`）、`--exec` 或直接执行二进制调用这些命令。源码开发版更新统一重新构建并切换版本目录。[升级处理器][S6]
 
 ### 1.3 真正要隔离的状态
 
@@ -119,16 +119,19 @@
 
 启动器从环境变量白名单重建运行环境：保留系统运行、终端、PATH、代理和证书配置；不继承官方 OpenCode 覆盖项、服务口令、提供商 API Key、发布参数或 shell 启动钩子。Windows 同时改写子进程的 `HOME/USERPROFILE/HOMEDRIVE/HOMEPATH/APPDATA/LOCALAPPDATA`，Linux 改写子进程 `HOME`；两端同时固定 XDG 和临时目录。Windows 调用结束或异常退出后恢复调用它的 PowerShell 环境和工作目录。
 
+PATH 保留父环境的原有条目。普通启动在其前面加入选中的开发 release/bin 和专用 Bun；`--exec` 只加入专用 Bun，不加入 release/bin，也不要求已安装开发产物。因此 `--exec` 中执行裸命令 `opencode` 仍可能命中官方版或其他安装。需要开发版时使用 `$OC` / `$Oc` 启动器或明确选定的开发二进制绝对路径，不依赖 PATH 猜测版本。
+
 Bun 源码运行及构建还可能加载开发 clone 中的 `.env`；不要从官方项目复制带有官方 DB、服务 URL 或发布参数的环境文件。编译产物的 Bun `autoloadDotenv` 已由构建脚本关闭。
 
 `--exec /程序绝对路径 参数...` 是启动器的辅助模式，用同一套环境执行 Bun、Git 或诊断程序；它保留当前工作目录。普通启动若发现当前目录不在 `ROOT` 下，则从 `ROOT/workspaces/scratch` 启动，避免在系统目录或官方项目里误开会话。传入显式项目路径时仍需自己选择开发副本。
 
 默认设定 `OPENCODE_CONFIG_PROJECT_DISABLE=1`，关闭服务端项目配置和项目指令发现。开发配置、规则、MCP、插件等从 `ROOT/config/opencode` 和开发 home 配置；按需单独配置身份、登录账号。不要把官方数据库、服务注册文件或整套配置链接到这里。[配置发现][S18]、[项目指令][S19]
 
-这里有两个需要据源码区分的边界：
+这里有三个需要据源码区分的边界：
 
 1. 当前 TUI 的自定义主题仍独立扫描工作目录祖先的 `.opencode/themes`，不受上述服务端开关控制。检查开发目录祖先是否有官方自定义主题；如有，将开发根目录放到没有这些祖先配置的路径。不能声称一个环境变量关闭了全部目录发现。[主题发现][S20]
-2. 这套方案隔离应用状态和通常的开发流程，**不改变操作系统账户权限**。不要让两套会话修改同一项目副本，也不要配置指向官方数据的绝对路径、软链接或服务 URL。若要约束任意修改后的代码/插件都无法访问官方文件，需要独立 OS 账户或虚拟机；环境变量不是文件访问沙箱。
+2. TUI 本地插件也有独立发现路径：从 Git/Hg 项目根到当前目录的 `.opencode/plugins`，以及开发全局配置的 `plugins` 目录。`OPENCODE_CONFIG_PROJECT_DISABLE=1` 不关闭这条客户端路径；发现的有效 TUI 插件仍可能安装依赖并运行。首次打开独立 clone 或复制的测试项目之前，检查这些目录及其中的链接，确认仅包含要在开发环境运行的插件；不要把官方项目的插件目录链接过来。服务端项目配置被关闭，不等于客户端不会加载项目插件。[TUI 插件发现][S29]、[TUI 插件加载][S30]
+3. 这套方案隔离应用状态和通常的开发流程，**不改变操作系统账户权限**。不要让两套会话修改同一项目副本，也不要配置指向官方数据的绝对路径、软链接或服务 URL。若要约束任意修改后的代码/插件都无法访问官方文件，需要独立 OS 账户或虚拟机；环境变量不是文件访问沙箱。
 
 两台机器分别初始化 ROOT、服务口令和数据；无需同步 `data/state/tmp`，尤其不要同步运行中的 SQLite 数据库。可以同步开发分支的源码提交，分别构建本机目标。
 
@@ -279,9 +282,13 @@ $Bun = Join-Path $OcRoot 'tools/bun/bin/bun.exe'
 $OcSource = Join-Path $OcRoot 'workspaces/opencode'
 $Pin = 'e31136bdbdb43e934d8bbd81e75a2065a2625699'
 $Git = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
-$Official = (Get-Command opencode.exe -CommandType Application | Select-Object -First 1).Source
+$Official = (Get-Command opencode.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+# 官方 ZIP 未加入 PATH 时，将上一行替换为它的实际绝对路径。
+if (-not $Official -or -not (Test-Path -LiteralPath $Official -PathType Leaf)) {
+    throw '请将 $Official 设置为现有官方 opencode.exe 的绝对路径，再执行此段'
+}
 
-Get-Command opencode.exe -All | Select-Object Source
+Get-Command opencode.exe -All -ErrorAction SilentlyContinue | Select-Object Source
 & $Official --version
 if ($LASTEXITCODE -ne 0) { throw '官方程序验证失败' }
 if (Test-Path -LiteralPath $OcRoot) { throw '初始化要求新目录；更新已有源码开发版见第 6 节' }
@@ -405,7 +412,9 @@ Linux 执行 `"$OFFICIAL" debug paths` 与 `"$OC" debug paths`；Windows 执行 
 
 源码开发版的 `home/config/data/state/cache/tmp/db` 必须全部在 ROOT 内，其中 home 必须是 `ROOT/home`。如果出现官方目录，停止开发服务并修正启动器后再继续，不导入真实会话或凭据。
 
-`debug paths` 仅证明当前 CLI 的路径。再执行源码开发版 **`api server.info`**，检查实际服务返回的 `version`、`pid`、`paths` 与开发安装吻合；`service status` 应返回选定的 `http://127.0.0.1:49476`。不要通过 `--server` 指向官方服务，也不要注入官方 `OPENCODE_PASSWORD`。
+`debug paths` 仅证明当前 CLI 的路径。再执行源码开发版 **`api server.info`**，检查实际服务返回的 `version`、`pid` 与开发安装吻合，`paths.tmp` 为 `ROOT/tmp/opencode`；`service status` 应返回选定的 `http://127.0.0.1:49476`。当前协议的 `paths` **只有 `tmp`**，不会报告服务端的 home、配置、数据或数据库路径，不能用它证明服务端全部目录均已隔离。[服务信息协议][S31]
+
+托管服务继承启动器环境，但开发 `config/opencode/service-local.json` 的 `env` 可以覆盖它。结合下面的服务 PID/可执行文件路径核验，并检查该开发配置中的 HOME、USERPROFILE、XDG、`OPENCODE_CONFIG_DIR`、`OPENCODE_DB` 等覆盖项是否仍指向开发目录；不要把含口令的完整配置复制进日志。不要通过 `--server` 指向官方服务，也不要注入官方 `OPENCODE_PASSWORD`。
 
 查看服务注册时只打印必要字段，避免把文件中的口令复制进日志或截图：
 
@@ -497,6 +506,7 @@ Windows 在 `$OcSource` 根目录运行：
 
 ```powershell
 & $Oc service stop
+if ($LASTEXITCODE -ne 0) { throw '开发服务停止失败，先处理错误再运行源码' }
 & $Oc --exec $Bun run dev --standalone (Join-Path $OcRoot 'workspaces/scratch')
 ```
 
@@ -513,7 +523,7 @@ Windows 在 `$OcSource` 根目录运行：
 3. 在源码根目录，通过启动器执行 `bun install --frozen-lockfile`、`bun run check` 和本机目标构建。相关测试在对应包目录运行；例如改动 `packages/core`，在该目录执行 `bun test`，不从仓库根运行测试。改动 public Protocol/Server `HttpApi` 时，按仓库要求在 `packages/client` 执行 `bun run generate`。
 4. 构建成功后退出全部开发 TUI，执行**开发** `service stop`，再备份开发的 `data/config/state/home`。这时数据库已停止写入，备份才可用于可靠回退。
 5. 重复第 3.4 或 4.4 节，把新产物复制到新版本目录并切换 `current.txt`；保留旧版本和备份。
-6. 再次启动开发服务，核对 `api server.info` 的版本、PID 和路径，执行所改功能的实际验收。
+6. 再次启动开发服务，按第 5.1 节核对 `api server.info` 的版本、PID、`paths.tmp` 和服务环境，执行所改功能的实际验收。
 
 启动器使用秒级时间戳；安装前确认新产物与上一安装的版本号不同，避免服务版本检测无法识别程序变化。遇到版本目录已存在时，先检查是否重复安装了同一产物。Bun 子命令在一个构建进程中继承相同版本号；运行启动器不会改写已编译版本。
 
@@ -521,7 +531,8 @@ Windows 在 `$OcSource` 根目录运行：
 
 ```bash
 BACKUP="$OC_ROOT/backups/$(date -u +%Y%m%d%H%M%S)"
-mkdir -p "$BACKUP"
+mkdir -p "$OC_ROOT/backups"
+mkdir "$BACKUP"  # 已存在时失败，避免重复执行把两次备份合并
 cp -a "$OC_ROOT/data" "$OC_ROOT/config" "$OC_ROOT/state" "$OC_ROOT/home" "$BACKUP/"
 cp "$OC_ROOT/current.txt" "$BACKUP/current.txt"
 ```
@@ -562,7 +573,7 @@ foreach ($part in @('data', 'config', 'state', 'home', 'current.txt')) {
 | 官方账号在源码开发版中消失 | 这是预期隔离结果；源码开发版单独登录。父 shell 的 API Key 默认也不继承 |
 | 私有 Git 仓库或外部 CLI 登录失效 | 开发 HOME 不含原来的 Git/SSH/云 CLI 配置；在开发环境单独配置，或有意识地增加必要白名单项，避免整份复用官方主目录 |
 | 服务端口冲突 | 关闭开发 TUI，用开发 `service set port <新空闲端口>` 配置；该命令会停止开发服务，再重新启动验证 |
-| 显示源码开发版的版本号但会话像官方版 | 检查 `debug paths`，再用 `api server.info` 核对实际服务；检查显式 `--server`、符号链接及开发配置里的外部路径 |
+| 显示源码开发版的版本号但会话像官方版 | 检查 `debug paths`，再按第 5.1 节核对服务版本、PID、`paths.tmp` 和服务环境；检查显式 `--server`、符号链接及开发配置里的外部路径 |
 | 服务环境仍指向别处 | `service-local.json` 的 `env` 会覆盖继承环境；不要复制官方配置或向其中写入官方 XDG/HOME/DB。检查后重启开发服务 |
 | Windows 输出 Access denied / 文件占用 | 退出开发 TUI并停止开发服务，复制到新 release 目录；保留官方进程，避免覆盖运行中的 `.exe` |
 | 项目 AGENTS/MCP 没有加载 | 默认禁用了项目发现；把开发所需内容独立配置到开发全局目录，或按第 6.1 节审查后改变该开关 |
@@ -573,7 +584,9 @@ foreach ($part in @('data', 'config', 'state', 'home', 'current.txt')) {
 
 2026-10-12 审查复核还验证了：Windows 使用 `git diff --binary HEAD --output` 保存的补丁可以恢复 LF 文本、中文文本和二进制文件，恢复后的哈希一致；非 Git 目录会显示预期提示；实际 PowerShell 启动器在同一分钟内生成不同秒位的版本号。Linux 资产选择片段以 x64、aarch64/arm64 和 glibc/musl 组合执行检查，并对照 Bun 官方发布资产清单核实名称；此检查不等同于在 ARM64 主机上构建。
 
-2026-10-13 复核使用 PowerShell 7.6.5、Bun 1.4.3 和 Git for Windows 2.45.1：确认 `--exec` 不依赖 `current.txt` 且不添加 release 的 PATH；版本读取支持含空格、单引号和中文的安装路径；根 `dev` 脚本正确传递参数；服务 PID 已退出时验收明确失败。调整后的 Git 补丁命令再次通过文本及二进制恢复验证，全部示例通过语法检查，Bash 启动器的 LF 属性已核对。以上均使用临时测试目录；本文构建步骤仍固定 Bun 1.4.2。
+2026-10-13 复核使用 PowerShell 7.6.5、Bun 1.4.3 和 Git for Windows 2.45.1：确认 `--exec` 不依赖 `current.txt` 且不添加 release 的 PATH；版本读取支持含空格、单引号和中文的安装路径；根 `dev` 脚本正确传递参数；服务 PID 已退出时验收明确失败。调整后的 Git 补丁命令再次通过文本及二进制恢复验证，全部示例通过语法检查。以上均使用临时测试目录；本文构建步骤仍固定 Bun 1.4.2。
+
+2026-10-22 使用 OpenCode 完成深度 review 后逐条复核，结论与采纳情况见[审查记录](reviews/build-isolation-review-2026-10-22.md)。本轮发现此前声称已固定的 Bash 启动器 LF 属性未落地，现已补齐规则；核实 31 个固定源码链接与本地 HEAD 一致，验证全部 11 段 PowerShell、10 段 Bash 示例的语法，以及 Windows 无 PATH 入口和 Linux 备份目录重用的失败分支。Bash 检查使用 Git Bash，不代表原生 Linux 验收。根目录 `bun run check` 因未安装依赖、缺少 `oxlint` 未能完成；本轮未安装依赖或执行全量构建。
 
 **没有据此宣称两台开发机完成了全量构建、真实 TUI 交互或模型调用验收。** Linux 与 Windows 的真实构建、端口、服务和双实例验收应分别执行第 3–5 节；构建脚本的产物检查也不能代替运行时验收。
 
@@ -614,3 +627,6 @@ foreach ($part in @('data', 'config', 'state', 'home', 'current.txt')) {
 [S26]: https://github.com/anomalyco/opencode/blob/e31136bdbdb43e934d8bbd81e75a2065a2625699/packages/tui/src/context/storage.tsx
 [S27]: https://github.com/anomalyco/opencode/blob/e31136bdbdb43e934d8bbd81e75a2065a2625699/script/publish.ts
 [S28]: https://github.com/anomalyco/opencode/blob/e31136bdbdb43e934d8bbd81e75a2065a2625699/packages/desktop/scripts/finalize-latest-json.ts
+[S29]: https://github.com/anomalyco/opencode/blob/e31136bdbdb43e934d8bbd81e75a2065a2625699/packages/tui/src/plugin/discovery.ts
+[S30]: https://github.com/anomalyco/opencode/blob/e31136bdbdb43e934d8bbd81e75a2065a2625699/packages/tui/src/plugin/context.tsx
+[S31]: https://github.com/anomalyco/opencode/blob/e31136bdbdb43e934d8bbd81e75a2065a2625699/packages/protocol/src/groups/server.ts
