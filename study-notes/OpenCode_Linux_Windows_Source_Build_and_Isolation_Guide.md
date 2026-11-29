@@ -1,6 +1,6 @@
 # OpenCode Linux / Windows 源码构建、独立安装与并存手册
 
-> 更新：2026-10-22。仅讨论当前 V2 架构的 CLI/TUI、Linux 和原生 Windows。
+> 更新：2026-11-29。仅讨论当前 V2 架构的 CLI/TUI、Linux 和原生 Windows。
 >
 > Linux 已通过 `curl -fsSL https://opencode.ai/v2/install | bash` 安装官方版；Windows 已下载并解压 [opencode-windows-x64.zip（2.0.6）](https://opencode.ai/files/bin/2.0.6/opencode-windows-x64.zip)。本文保留这两份安装，另外构建、安装源码开发版。
 >
@@ -112,7 +112,7 @@
 
 本手册附带两个可复制使用的启动器：
 
-- Linux：[scripts/opencode-dev.sh](scripts/opencode-dev.sh)，保存为 LF 换行，安装时命名为 `opencode-dev`；仓库已通过 `.gitattributes` 固定其 LF 换行。
+- Linux：[scripts/opencode-dev.sh](scripts/opencode-dev.sh)，要求 **Bash 4.4+**，保存为 LF 换行，安装时命名为 `opencode-dev`；仓库已通过 `.gitattributes` 固定其 LF 换行。
 - Windows：[scripts/opencode-dev.ps1](scripts/opencode-dev.ps1)，要求 **PowerShell 7.3+（`pwsh`）**，用 `&` 调用。
 
 将对应脚本复制到开发安装根目录，脚本所在目录就是 `ROOT`。不要 `source` / dot-source；不要把开发可执行文件目录加入全局 PATH，也不要覆盖现有 `opencode` alias。启动器内部会把开发可执行文件目录放在子进程 PATH 首位。
@@ -139,7 +139,7 @@ Bun 源码运行及构建还可能加载开发 clone 中的 `.env`；不要从�
 
 ### 3.1 记录官方安装，创建新目录
 
-使用 Bash。准备 Git、curl、unzip、CA 证书和提供 `ss` 的 iproute2；Linux Bun 的系统要求见 [Bun 安装文档](https://bun.com/docs/installation)。以下从**包含本手册及其 scripts 的仓库目录**开始，在同一终端依次执行；`GUIDE_REPO` 仅用来复制启动器，实际开发会另建 clone。
+使用 **Bash 4.4+**，可先用 `bash --version` 检查。准备 Git、curl、unzip、CA 证书和提供 `ss` 的 iproute2；Linux Bun 的系统要求见 [Bun 安装文档](https://bun.com/docs/installation)。以下从**包含本手册及其 scripts 的仓库目录**开始，在同一终端依次执行；`GUIDE_REPO` 仅用来复制启动器，实际开发会另建 clone。
 
 ```bash
 set -euo pipefail
@@ -382,7 +382,7 @@ Move-Item -LiteralPath (Join-Path $OcRoot 'current.txt.new') -Destination (Join-
 ### 4.5 第一次启动
 
 ```powershell
-if (Get-NetTCPConnection -LocalPort 49476 -State Listen -ErrorAction SilentlyContinue) {
+if (Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object { $_.LocalPort -eq 49476 }) {
     throw '49476 已被占用，请在开发 service-local.json 中选择另一个空闲端口'
 }
 Set-Location -LiteralPath (Join-Path $OcRoot 'workspaces')
@@ -395,6 +395,8 @@ if ($LASTEXITCODE -ne 0) { throw '开发服务启动失败' }
 & $Oc api server.info
 & $Oc .
 ```
+
+端口预检先查询监听连接，再筛选目标端口；查询失败会中止，不能把权限、CIM 或命令不可用的错误当作端口空闲。修复查询错误后再继续，最终仍以 `service start` 成功为准。
 
 需要登录时执行 `& $Oc auth login`，身份保存在开发数据库。可在当前用户的 PowerShell profile 中增加名称不同的快捷函数：
 
@@ -587,6 +589,8 @@ foreach ($part in @('data', 'config', 'state', 'home', 'current.txt')) {
 2026-10-13 复核使用 PowerShell 7.6.5、Bun 1.4.3 和 Git for Windows 2.45.1：确认 `--exec` 不依赖 `current.txt` 且不添加 release 的 PATH；版本读取支持含空格、单引号和中文的安装路径；根 `dev` 脚本正确传递参数；服务 PID 已退出时验收明确失败。调整后的 Git 补丁命令再次通过文本及二进制恢复验证，全部示例通过语法检查。以上均使用临时测试目录；本文构建步骤仍固定 Bun 1.4.2。
 
 2026-10-22 使用 OpenCode 完成深度 review 后逐条复核，结论与采纳情况见[审查记录](reviews/build-isolation-review-2026-10-22.md)。本轮发现此前声称已固定的 Bash 启动器 LF 属性未落地，现已补齐规则；核实 31 个固定源码链接与本地 HEAD 一致，验证全部 11 段 PowerShell、10 段 Bash 示例的语法，以及 Windows 无 PATH 入口和 Linux 备份目录重用的失败分支。Bash 检查使用 Git Bash，不代表原生 Linux 验收。根目录 `bun run check` 因未安装依赖、缺少 `oxlint` 未能完成；本轮未安装依赖或执行全量构建。
+
+2026-11-29 使用本机 pi（`deepseek/deepseek-v4-pro`）完成独立只读审查，原报告与逐条处理见 [pi 审查复核记录](reviews/build-isolation-pi-review-2026-11-29.md)。本轮补充 Bash 4.4+ 前置要求，修正 Windows 端口预检吞掉查询错误的问题；验证占用、空闲和查询失败分支，并确认原 Git 补丁命令在 PowerShell 的 `Windows`、`Standard` 模式下均能正确恢复文本及二进制文件。重新通过全部示例语法、Windows 启动器局部探针和 31 个固定源码链接检查。根目录 `bun run check` 仍因缺少 `oxlint` 未能完成。
 
 **没有据此宣称两台开发机完成了全量构建、真实 TUI 交互或模型调用验收。** Linux 与 Windows 的真实构建、端口、服务和双实例验收应分别执行第 3–5 节；构建脚本的产物检查也不能代替运行时验收。
 
