@@ -2,6 +2,7 @@ import { expect, test } from "bun:test"
 import { createRoot } from "solid-js"
 import { createData, type CreateDataInput } from "../src/solid"
 import { OpenCode, type OpenCodeEvent, type SessionInboxCompaction, type SessionInboxInfo } from "../src/promise"
+import { until } from "./fixture/turn"
 
 test("admits compaction before model setup and serializes the following prompt", async () => {
   using fixture = setup()
@@ -99,20 +100,8 @@ test.each(["started", "cancelled", "failed"])(
     if (kind === "started") {
       expect(fixture.data.session.message.list(sessionID)).toMatchObject([{ type: "compaction", status: "running" }])
       const model = { providerID: "demo", id: "model" }
-      const providerState = { responseId: "summary-response" }
+      const native = { messages: [] }
       const tokens = { input: 10, output: 4, reasoning: 0, cache: { read: 3, write: 0 } }
-      const providerContext = {
-        version: 1 as const,
-        provenance: {
-          providerID: "demo",
-          provider: "demo",
-          modelID: "model",
-          route: "demo-responses",
-          protocol: "demo",
-          endpoint: "digest",
-        },
-        messages: [],
-      }
       fixture.emit({
         ...event,
         type: "session.compaction.ended",
@@ -120,10 +109,9 @@ test.each(["started", "cancelled", "failed"])(
           sessionID,
           reason: "manual",
           model,
-          providerState,
-          providerContext,
+          credentialID: "cred_demo",
+          native,
           text: "Summary",
-          recent: "Recent",
           cost: 0.01,
           tokens,
         },
@@ -135,8 +123,8 @@ test.each(["started", "cancelled", "failed"])(
           status: "completed",
           summary: "Summary",
           model,
-          providerState,
-          providerContext,
+          credentialID: "cred_demo",
+          native,
           cost: 0.01,
           tokens,
         },
@@ -426,10 +414,4 @@ function setup(override?: (request: Request) => Promise<Response | undefined>) {
   }
 }
 
-async function wait(predicate: () => boolean) {
-  for (let attempt = 0; attempt < 100; attempt++) {
-    if (predicate()) return
-    await Bun.sleep(5)
-  }
-  throw new Error("Timed out waiting for request")
-}
+const wait = until

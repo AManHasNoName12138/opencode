@@ -1,7 +1,7 @@
 export * as SessionRevert from "./revert.js"
 
 import { and, asc, eq, gt } from "drizzle-orm"
-import { Effect, Schema } from "effect"
+import { Effect } from "effect"
 import { Database } from "../database/database.js"
 import { Bus } from "../bus.js"
 import { Instance } from "../instance/service.js"
@@ -11,41 +11,55 @@ import { SessionEvent } from "./event.js"
 import { MessageNotFoundError } from "./error.js"
 import { SessionMessage } from "./message.js"
 import { SessionSchema } from "./schema.js"
+import { SessionHistory } from "./history.js"
 import { SessionMessageTable } from "./sql.js"
 
 interface BoundaryInput {
   readonly sessionID: SessionSchema.ID
   readonly messageID: SessionMessage.ID
+  readonly files?: boolean
 }
 
 export const stage = Effect.fn("SessionRevert.stage")(function* (input: {
   session: SessionSchema.Info
   messageID: SessionMessage.ID
   files?: boolean
+  /** Runs after validating `messageID` and before capturing or restoring files. */
+  beforeRestore?: Effect.Effect<void>
 }) {
   const instances = yield* Instance.Service
   const database = yield* Database.Service
   const bus = yield* Bus.Service
 
   return yield* Effect.gen(function* () {
+    const revertFiles = input.files !== false
+    const next = yield* plan(database.db, {
+      sessionID: input.session.id,
+      messageID: input.messageID,
+      files: revertFiles,
+    })
+    if (input.beforeRestore !== undefined) yield* input.beforeRestore
     const snapshot = yield* Snapshot.Service
-    const original = input.session.revert?.snapshot
-      ? Snapshot.ID.make(input.session.revert.snapshot)
-      : yield* snapshot.capture()
-    const next = yield* plan(database.db, { sessionID: input.session.id, messageID: input.messageID })
+    const original = revertFiles
+      ? (input.session.revert?.snapshot ?? (yield* snapshot.capture()))
+      : input.session.revert?.snapshot
     const restore = new Map<RelativePath, Snapshot.ID>()
     if (original) {
       for (const file of input.session.revert?.files ?? []) restore.set(RelativePath.make(file.file), original)
     }
-    if (input.files !== false) for (const [file, tree] of next) restore.set(file, tree)
+    if (revertFiles) for (const [file, tree] of next) restore.set(file, tree)
     if (restore.size) yield* snapshot.restore({ files: restore })
-    const paths = input.files === false ? [] : Array.from(next.keys())
-    const files = original
-      ? yield* snapshot.diff({ from: original, to: (yield* snapshot.capture()) ?? original, paths })
-      : []
+    const files =
+      revertFiles && original
+        ? yield* snapshot.diff({
+            from: original,
+            to: (yield* snapshot.capture()) ?? original,
+            paths: Array.from(next.keys()),
+          })
+        : []
     const revert = {
       messageID: input.messageID,
-      snapshot: original,
+      snapshot: revertFiles ? original : undefined,
       files,
     } satisfies SessionSchema.Info["revert"]
     yield* bus.publish(SessionEvent.RevertEvent.Staged, {
@@ -62,7 +76,7 @@ export const clear = Effect.fn("SessionRevert.clear")(function* (session: Sessio
   yield* Effect.gen(function* () {
     const snapshot = yield* Snapshot.Service
     if (!session.revert) return
-    const original = session.revert.snapshot ? Snapshot.ID.make(session.revert.snapshot) : undefined
+    const original = session.revert.snapshot
     if (original)
       yield* snapshot.restore({
         files: new Map((session.revert.files ?? []).map((file) => [RelativePath.make(file.file), original])),
@@ -89,6 +103,7 @@ const plan = Effect.fn("SessionRevert.plan")(function* (db: Database.Interface["
     .get()
     .pipe(Effect.orDie)
   if (!boundary) return yield* new MessageNotFoundError(input)
+  if (input.files === false) return new Map<RelativePath, Snapshot.ID>()
   const rows = yield* db
     .select()
     .from(SessionMessageTable)
@@ -102,13 +117,11 @@ const plan = Effect.fn("SessionRevert.plan")(function* (db: Database.Interface["
     .orderBy(asc(SessionMessageTable.seq))
     .all()
     .pipe(Effect.orDie)
-  const decode = Schema.decodeUnknownEffect(SessionMessage.Info)
   const files = new Map<RelativePath, Snapshot.ID>()
   for (const row of rows) {
-    const message = yield* decode({ ...row.data, id: row.id, type: row.type }).pipe(Effect.orDie)
+    const message = SessionHistory.decodeMessageRowSync(row)
     if (message.type !== "assistant" || !message.snapshot?.start) continue
-    for (const file of message.snapshot.files ?? [])
-      if (!files.has(file)) files.set(file, Snapshot.ID.make(message.snapshot.start))
+    for (const file of message.snapshot.files ?? []) if (!files.has(file)) files.set(file, message.snapshot.start)
   }
   return files
 })

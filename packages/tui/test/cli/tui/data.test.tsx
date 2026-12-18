@@ -25,6 +25,7 @@ import { createApi, createEventStream, createFetch, directory, json, worktree } 
 import { emptyThemeSource, tmpdir } from "../../fixture/fixture"
 import { TestTuiContexts } from "../../fixture/tui-environment"
 import { createTuiResolvedConfig } from "../../fixture/tui-runtime"
+import { until } from "../../fixture/turn"
 
 const formFields = [{ key: "authorization", type: "external", url: "https://example.com" }] satisfies [
   {
@@ -34,19 +35,13 @@ const formFields = [{ key: "authorization", type: "external", url: "https://exam
   },
 ]
 
-async function wait(fn: () => boolean, timeout = 2000) {
-  const start = Date.now()
-  while (!fn()) {
-    if (Date.now() - start > timeout) throw new Error("timed out waiting for condition")
-    await Bun.sleep(10)
-  }
-}
+const wait = until
 
 function emitEvent(events: ReturnType<typeof createEventStream>, event: OpenCodeEvent) {
   events.emit({ ...event, location: { directory } })
 }
 
-const config = createTuiResolvedConfig()
+const config = createTuiResolvedConfig({ session: { verbosity: "medium" } })
 
 function DataProvider(props: ParentProps) {
   return (
@@ -113,13 +108,14 @@ test("does not preload session summaries into the data context", async () => {
   }
 })
 
-test("syncs VCS info and applies branch updates", async () => {
+test("syncs VCS info and reloads it on branch updates", async () => {
   const events = createEventStream()
+  let branch = "main"
   const calls = createFetch((url) => {
     if (url.pathname !== "/api/vcs") return undefined
     return json({
       location: { directory, project: { id: "proj_test", directory: worktree, canonical: worktree } },
-      data: { branch: { current: "main", default: "main" } },
+      data: { branch: { current: branch, default: "main" } },
     })
   }, events)
   let data!: ReturnType<typeof useData>
@@ -143,6 +139,7 @@ test("syncs VCS info and applies branch updates", async () => {
 
   try {
     await wait(() => data.location.vcs.info()?.branch.current === "main")
+    branch = "feature"
     emitEvent(events, {
       id: "evt_vcs_branch",
       created: Date.now(),
@@ -692,7 +689,6 @@ test("restores running manual compaction before applying live deltas", async () 
             status: "running",
             reason: "manual",
             summary: "Existing ",
-            recent: "",
             time: { created: 1 },
           },
         ],
@@ -802,7 +798,7 @@ test("reconnects the event stream and resyncs active data", async () => {
 
   const app = await testRender(() => (
     <TestTuiContexts>
-      <ClientProvider api={createApi(calls.fetch)}>
+      <ClientProvider api={createApi(calls.fetch)} reconnectDelay={10}>
         <ProjectProvider>
           <DataProvider>
             <Probe />
@@ -825,11 +821,11 @@ test("reconnects the event stream and resyncs active data", async () => {
     expect(client.connection.attempt()).toBe(1)
     expect(client.connection.error()).toBe("Event stream disconnected")
 
-    await wait(() => requests.active === 2 && client.connection.status() === "connected", 4000)
+    await wait(() => requests.active === 2 && client.connection.status() === "connected")
     resolveActive(json({ data: { "session-new": { type: "running" } } }))
     void data.session.message.sync("session-stale")
 
-    await wait(() => data.location.model.list()?.[0]?.id === "model-2", 4000)
+    await wait(() => data.location.model.list()?.[0]?.id === "model-2")
     await wait(() => data.session.status("session-stale") === "idle")
     await wait(() => requests.message === 2)
     expect(data.session.message.get("session-stale", "message-stale")?.id).toBe("message-stale")
@@ -1193,7 +1189,7 @@ test("loads older pages until the oldest exploration group is complete before re
     await wait(() => answer() !== undefined)
     const mounted = answer()
     older.resolve()
-    await wait(() => synced.length > 0, 4000)
+    await wait(() => synced.length > 0)
     expect(pages).toEqual(["32-52", "12-32", "0-12"])
     // Sync is reported only once the group's true first read is loaded.
     expect(synced[0]).toMatchObject({ type: "message", messageID: "msg_000" })
@@ -1627,7 +1623,7 @@ test("tracks session status from active sessions and execution events", async ()
       created: 1,
       type: "session.compaction.started",
       durable: durable("session-manual", 2),
-      data: { sessionID: "session-manual", reason: "manual", recent: "", inputID: "message-compaction" },
+      data: { sessionID: "session-manual", reason: "manual", inputID: "message-compaction" },
     })
     emitEvent(events, {
       id: "evt_manual_compaction_delta",
@@ -1646,7 +1642,7 @@ test("tracks session status from active sessions and execution events", async ()
       created: 3,
       type: "session.compaction.ended",
       durable: durable("session-manual", 4),
-      data: { sessionID: "session-manual", reason: "manual", text: "Streamed summary", recent: "recent" },
+      data: { sessionID: "session-manual", reason: "manual", text: "Streamed summary" },
     })
     await wait(() => {
       const message = data.session.message.get("session-manual", "message-compaction")
@@ -1664,7 +1660,7 @@ test("tracks session status from active sessions and execution events", async ()
       created: 0,
       type: "session.compaction.started",
       durable: durable("session-live", 2),
-      data: { sessionID: "session-live", reason: "auto", recent: "" },
+      data: { sessionID: "session-live", reason: "auto" },
     })
     emitEvent(events, {
       id: "evt_compaction_delta_1",
@@ -1689,7 +1685,7 @@ test("tracks session status from active sessions and execution events", async ()
       created: 0,
       type: "session.compaction.ended",
       durable: durable("session-live", 5),
-      data: { sessionID: "session-live", reason: "auto", text: "Live summary", recent: "recent" },
+      data: { sessionID: "session-live", reason: "auto", text: "Live summary" },
     })
     await wait(() => {
       const message = data.session.message.get("session-live", "msg_compaction_started")
@@ -1765,7 +1761,7 @@ test.each(["before", "between", "after"])("shows compaction admitted %s steers i
       created: 4,
       type: "session.compaction.started",
       durable: durable(sessionID, 4),
-      data: { sessionID, reason: "manual", recent: "", inputID: "compact" },
+      data: { sessionID, reason: "manual", inputID: "compact" },
     })
     await wait(() => rows[0]?.type === "message")
     expect(unwrap(rows)).toMatchObject(["compact", "a", "b"].map((messageID) => ({ type: "message", messageID })))
@@ -1774,7 +1770,7 @@ test.each(["before", "between", "after"])("shows compaction admitted %s steers i
       created: 5,
       type: "session.compaction.ended",
       durable: durable(sessionID, 5),
-      data: { sessionID, reason: "manual", text: "## Objective\n- Checkpoint", recent: "" },
+      data: { sessionID, reason: "manual", text: "## Objective\n- Checkpoint" },
     })
     for (const [index, id] of ["a", "b"].entries()) {
       emitEvent(events, {
@@ -1900,7 +1896,6 @@ test("restores queued compaction from durable pending input", async () => {
       data: {
         sessionID,
         reason: "manual",
-        recent: "",
         inputID: "message-compaction-queued",
       },
     })
@@ -1912,7 +1907,7 @@ test("restores queued compaction from durable pending input", async () => {
       created: 3,
       type: "session.compaction.ended",
       durable: durable(sessionID, 7),
-      data: { sessionID, reason: "manual", text: "Summary", recent: "" },
+      data: { sessionID, reason: "manual", text: "Summary" },
     })
     expect(data.session.pending.list(sessionID).map((item) => item.id)).toEqual(["message-compaction-later"])
 
@@ -2411,7 +2406,7 @@ test("reconciles active session permissions when the event stream reconnects", a
 
   const app = await testRender(() => (
     <TestTuiContexts>
-      <ClientProvider api={createApi(fetch.fetch)}>
+      <ClientProvider api={createApi(fetch.fetch)} reconnectDelay={10}>
         <ProjectProvider>
           <DataProvider>
             <Probe />
@@ -2761,7 +2756,7 @@ test("resyncs global forms only for the active location after reconnect", async 
 
     events.disconnect()
 
-    await wait(() => data.session.form.list("global", home)?.[0]?.id === "frm_default_2", 4000)
+    await wait(() => data.session.form.list("global", home)?.[0]?.id === "frm_default_2")
     expect(data.session.form.list("global", other)?.[0]?.id).toBe("frm_other_1")
     expect(requests).toHaveLength(1)
     expect(requests.map((url) => url.searchParams.get("location[directory]") ?? directory)).toEqual([home.directory])
@@ -2801,7 +2796,7 @@ test("reconciles active session forms when the event stream reconnects", async (
 
   const app = await testRender(() => (
     <TestTuiContexts>
-      <ClientProvider api={createApi(fetch.fetch)}>
+      <ClientProvider api={createApi(fetch.fetch)} reconnectDelay={10}>
         <ProjectProvider>
           <DataProvider>
             <Probe />
@@ -2916,7 +2911,7 @@ test("settles pending tools when a live failure arrives", async () => {
         id: "call-1",
         input: {},
         executed: false,
-        state: { call: true },
+        native: { call: true },
       },
     })
     emitEvent(events, {
@@ -2952,7 +2947,7 @@ test("settles pending tools when a live failure arrives", async () => {
         id: "call-1",
         error: { type: "unknown", message: "aborted" },
         executed: false,
-        resultState: { result: true },
+        native: { result: true },
       },
     })
 
@@ -2979,8 +2974,7 @@ test("settles pending tools when a live failure arrives", async () => {
     expect(tool.state.metadata).toBeUndefined()
     expect(tool.state.content).toBeUndefined()
     expect(tool.executed).toBe(false)
-    expect(tool.providerState).toEqual({ call: true })
-    expect(tool.providerResultState).toEqual({ result: true })
+    expect(tool.native).toEqual({ call: true, result: true })
     expect(sync.session.message.list("session-1").map((message) => message.type)).toEqual([
       "agent-switched",
       "model-switched",

@@ -1,18 +1,53 @@
 import { Effect, Schema, type Stream } from "effect"
-import type { Media } from "../../media.js"
+import type { Tool } from "@opencode/schema/tool"
+import { Media } from "../../media.js"
 import { Framing } from "../../route/framing.js"
 import type { MediaProtocol } from "../../route/media-protocol.js"
-import { AIError, ContentPolicyError, ProviderID, type MediaUsage, type ProviderMetadata } from "../../schema/index.js"
-import { ProviderShared } from "../shared.js"
+import { AIError, ProviderID, Usage, type NativeMetadata } from "../../schema/index.js"
+import { knownString, lenient, optionalNull, ProviderShared } from "../shared.js"
 import { MediaInput } from "./media-input.js"
+import { reportedCode } from "../../utils/provider-codes.js"
 
 const PROVIDER = ProviderID.make("google")
 
-const UsageMetadata = Schema.Struct({
-  promptTokenCount: Schema.optional(Schema.Number),
-  candidatesTokenCount: Schema.optional(Schema.Number),
-  totalTokenCount: Schema.optional(Schema.Number),
+export const SafetySetting = Schema.Struct({
+  category: knownString<
+    | "HARM_CATEGORY_UNSPECIFIED"
+    | "HARM_CATEGORY_HATE_SPEECH"
+    | "HARM_CATEGORY_DANGEROUS_CONTENT"
+    | "HARM_CATEGORY_HARASSMENT"
+    | "HARM_CATEGORY_SEXUALLY_EXPLICIT"
+    | "HARM_CATEGORY_CIVIC_INTEGRITY"
+  >(),
+  threshold: knownString<
+    | "HARM_BLOCK_THRESHOLD_UNSPECIFIED"
+    | "BLOCK_LOW_AND_ABOVE"
+    | "BLOCK_MEDIUM_AND_ABOVE"
+    | "BLOCK_ONLY_HIGH"
+    | "BLOCK_NONE"
+    | "OFF"
+  >(),
 })
+
+/** Gemini's per-modality token counts (`promptTokensDetails`, `candidatesTokensDetails`); malformed ones decode as absent. */
+export const ModalityTokenCounts = lenient(
+  Schema.Array(Schema.Struct({ modality: Schema.String, tokenCount: Schema.optional(Schema.Number) })),
+)
+
+const UsageMetadata = Schema.StructWithRest(
+  Schema.Struct({
+    promptTokenCount: optionalNull(Schema.Number),
+    cachedContentTokenCount: optionalNull(Schema.Number),
+    toolUsePromptTokenCount: optionalNull(Schema.Number),
+    candidatesTokenCount: optionalNull(Schema.Number),
+    thoughtsTokenCount: optionalNull(Schema.Number),
+    totalTokenCount: optionalNull(Schema.Number),
+    ...ProviderShared.ReportedBilling.fields,
+    promptTokensDetails: ModalityTokenCounts,
+    candidatesTokensDetails: ModalityTokenCounts,
+  }),
+  [Schema.Record(Schema.String, Schema.Unknown)],
+)
 type UsageMetadata = Schema.Schema.Type<typeof UsageMetadata>
 
 export const chunk = <const Part extends Schema.Top>(part: Part) =>
@@ -63,11 +98,12 @@ export const blocked = (name: string, chunk: Chunk, frame: string) => {
   const feedback = chunk.promptFeedback
   if (feedback?.blockReason === undefined) return undefined
   return new AIError({
-    reason: new ContentPolicyError({
+    reason: new AIError.ContentFilter({
       message: `${name} blocked the request (${feedback.blockReason})${
         feedback.blockReasonMessage === undefined ? "" : `: ${feedback.blockReasonMessage}`
       }`,
       body: frame,
+      code: reportedCode(frame, undefined),
     }),
   })
 }
@@ -89,39 +125,70 @@ const CONTENT_FILTER_REASONS = new Set([
 export const contentFiltered = (finishReason: string | undefined) =>
   finishReason !== undefined && CONTENT_FILTER_REASONS.has(finishReason)
 
-/** Callers check that the response produced no output: a policy stop after output is a partial result instead. */
-export const withheld = (name: string, chunk: Chunk, frame: string) => {
+/**
+ * A media answer that stopped before finishing, at a safety or policy filter or at the output token limit, even when
+ * part of it already arrived: a cut-off transcript or clip is not a complete result. A transcript's text so far is
+ * the error's `partial`; audio has none.
+ */
+export const stopped = (name: string, chunk: Chunk, frame: string, partial: string) => {
   const finishReason = chunk.candidates?.[0]?.finishReason
-  if (!contentFiltered(finishReason)) return undefined
-  return new AIError({
-    reason: new ContentPolicyError({ message: `${name} withheld its output (${finishReason})`, body: frame }),
+  if (contentFiltered(finishReason))
+    return new AIError({
+      reason: new AIError.ContentFilter({
+        message: `${name} withheld its output (${finishReason})`,
+        body: frame,
+        code: reportedCode(frame, undefined),
+      }),
+    })
+  if (finishReason === "MAX_TOKENS")
+    return new AIError({
+      reason: new AIError.Incomplete({
+        message: `${name} stopped at its output token limit (${finishReason})`,
+        body: frame,
+        finish: { reason: "length", raw: finishReason },
+      }),
+      partial: { text: partial },
+    })
+  return undefined
+}
+
+export const usage = (usage: UsageMetadata | undefined) => {
+  if (usage === undefined) return undefined
+  const promptTokens = ProviderShared.sumTokens(
+    usage.promptTokenCount ?? undefined,
+    usage.toolUsePromptTokenCount ?? undefined,
+  )
+  const cached = usage.cachedContentTokenCount ?? undefined
+  const thoughts = usage.thoughtsTokenCount ?? undefined
+  const visible = usage.candidatesTokenCount ?? undefined
+  const nonCached = ProviderShared.subtractTokens(promptTokens, cached)
+  const outputTokens = visible !== undefined ? visible + (thoughts ?? 0) : undefined
+  return new Usage({
+    inputTokens: promptTokens,
+    outputTokens,
+    nonCachedInputTokens: nonCached,
+    cacheReadInputTokens: cached,
+    reasoningTokens: thoughts,
+    totalTokens: ProviderShared.totalTokens(promptTokens, outputTokens, usage.totalTokenCount ?? undefined),
+    cost: usage.cost == null ? undefined : ProviderShared.charged(usage.cost),
+    ...modalityUsage(usage.promptTokensDetails, usage.candidatesTokensDetails),
+    native: { google: usage },
   })
 }
 
-/** Any finish reason other than `STOP` means the output may be cut short, so it is surfaced rather than dropped. */
-export const notices = (name: string, state: Metadata): ReadonlyArray<Media.Notice> | undefined =>
-  state.finishReason === undefined || state.finishReason === "STOP"
-    ? undefined
-    : [
-        {
-          type: contentFiltered(state.finishReason) ? "filtered" : "other",
-          message: `${name} finished with ${state.finishReason}`,
-          providerMetadata: { google: { finishReason: state.finishReason } },
-        },
-      ]
+type ModalityTokenCount = { readonly modality: string; readonly tokenCount?: number }
 
-export const usage = (usage: UsageMetadata | undefined): MediaUsage | undefined =>
-  usage === undefined
-    ? undefined
-    : {
-        type: "tokens",
-        input: usage.promptTokenCount,
-        output: usage.candidatesTokenCount,
-        total: ProviderShared.totalTokens(usage.promptTokenCount, usage.candidatesTokenCount, usage.totalTokenCount),
-        details: { google: usage },
-      }
+/** Image, audio and video token meters from Gemini's per-modality prompt and candidate counts. */
+export const modalityUsage = (
+  prompt: ReadonlyArray<ModalityTokenCount> | undefined,
+  candidates: ReadonlyArray<ModalityTokenCount> | undefined,
+) =>
+  ProviderShared.modalityUsage(
+    prompt?.map((item) => ({ modality: item.modality, tokens: item.tokenCount })),
+    candidates?.map((item) => ({ modality: item.modality, tokens: item.tokenCount })),
+  )
 
-export const providerMetadata = (state: Metadata): ProviderMetadata => ({
+export const nativeMetadata = (state: Metadata): NativeMetadata => ({
   google: { finishReason: state.finishReason, modelVersion: state.modelVersion, responseId: state.responseId },
 })
 
@@ -132,7 +199,11 @@ export const path = (model: string, mode: MediaProtocol.Mode) =>
 export const frames = (bytes: Stream.Stream<Uint8Array, AIError>, mode: MediaProtocol.Mode) =>
   mode === "stream" ? Framing.sse.frame(bytes) : Framing.document.frame(bytes)
 
-// Gemini does not fetch public URLs; inline payloads and Gemini Files references are the accepted inputs.
+export const toolMedia = (item: Tool.FileContent) =>
+  item.mime.startsWith("video/") && item.uri.startsWith("gs://")
+    ? Media.ref(PROVIDER, item.uri, item.mime)
+    : ProviderShared.toolFileMedia(item).media
+
 export const mediaPart = (
   route: string,
   asset: Media.Asset,
@@ -141,10 +212,13 @@ export const mediaPart = (
   | { readonly inlineData: { readonly mimeType: string; readonly data: string } },
   AIError
 > => {
-  const fileUri = MediaInput.refID(asset, PROVIDER)
+  const fileUri =
+    asset.kind === "video" && asset.source.type === "url" && /^https?:\/\//i.test(asset.source.url)
+      ? asset.source.url
+      : MediaInput.refID(asset, PROVIDER)
   if (fileUri !== undefined) return Effect.succeed({ fileData: { mimeType: asset.mediaType, fileUri } })
   return ProviderShared.requireInlineMedia(route, asset).pipe(
-    Effect.map((media) => ({ inlineData: { mimeType: media.mime, data: media.base64 } })),
+    Effect.map((media) => ({ inlineData: { mimeType: media.mediaType, data: media.base64 } })),
   )
 }
 

@@ -3,6 +3,7 @@ import { InputRenderable, TextareaRenderable } from "@opentui/core"
 import { directory, json } from "./fixture/tui-client"
 import { tmpdir } from "./fixture/fixture"
 import { createAppFixture } from "./fixture/app"
+import { until } from "./fixture/turn"
 
 test("custom commands commit the captured agent, model and variant before execution", async () => {
   await using state = await tmpdir()
@@ -71,7 +72,13 @@ test("custom commands commit the captured agent, model and variant before execut
     await setup.mockInput.typeText("second")
     await setup.renderOnce()
     setup.mockInput.pressEnter()
-    await setup.waitForFrame((frame) => frame.includes("Select variant") && frame.includes("low"))
+    // DialogSelect focuses its filter on a timer; typing earlier is dropped and Enter picks "Default".
+    await setup.waitForFrame(
+      (frame) =>
+        frame.includes("Select variant") &&
+        frame.includes("low") &&
+        setup.renderer.currentFocusedRenderable instanceof InputRenderable,
+    )
     await setup.mockInput.typeText("low")
     await setup.renderOnce()
     setup.mockInput.pressEnter()
@@ -109,9 +116,5 @@ test("custom commands commit the captured agent, model and variant before execut
 })
 
 async function waitForFrame(setup: Awaited<ReturnType<typeof createAppFixture>>, matches: (frame: string) => boolean) {
-  const started = Date.now()
-  while (!matches(setup.captureCharFrame())) {
-    if (Date.now() - started > 2_000) throw new Error("Timed out waiting for command selection frame")
-    await Bun.sleep(10)
-  }
+  await until(() => matches(setup.captureCharFrame()))
 }

@@ -3,19 +3,18 @@ import { PtyTicket } from "@opencode/schema/pty-ticket"
 import { Location } from "@opencode/schema/location"
 import { Context, Schema } from "effect"
 import { HttpApiEndpoint, HttpApiGroup, HttpApiMiddleware, HttpApiSchema, OpenApi } from "effect/http-api"
-import { ForbiddenError, LocationNotFoundError, PtyNotFoundError } from "../errors.js"
+import { ForbiddenError, LocationNotFoundError, PtyNotFoundError, ServiceUnavailableError } from "../errors.js"
 import { LocationQuery, locationQueryOpenApi } from "./location.js"
 
 export const PTY_CONNECT_TICKET_QUERY = "ticket"
 export const PTY_CONNECT_TOKEN_HEADER = "x-opencode-ticket"
 export const PTY_CONNECT_TOKEN_HEADER_VALUE = "1"
+export const PTY_CONNECT_PATH = "/api/pty/:ptyID/connect"
 
-const PTY_CONNECT_PATH = /^\/api\/pty\/[^/]+\/connect$/
+const PTY_CONNECT_URL = /^\/api\/pty\/[^/]+\/connect$/
 
-// Authorization middleware skips credential checks when this matches; the PTY connect handler
-// is then responsible for consuming and validating the ticket.
 export function hasPtyConnectTicketURL(url: URL) {
-  return PTY_CONNECT_PATH.test(url.pathname) && !!url.searchParams.get(PTY_CONNECT_TICKET_QUERY)
+  return PTY_CONNECT_URL.test(url.pathname) && !!url.searchParams.get(PTY_CONNECT_TICKET_QUERY)
 }
 
 export const makePtyGroup = <LocationId extends HttpApiMiddleware.AnyId, LocationService>(
@@ -41,6 +40,7 @@ export const makePtyGroup = <LocationId extends HttpApiMiddleware.AnyId, Locatio
         query: LocationQuery,
         payload: Pty.CreateInput,
         success: Location.response(Pty.Info),
+        error: ServiceUnavailableError,
       })
         .annotateMerge(locationQueryOpenApi)
         .annotateMerge(
@@ -104,7 +104,11 @@ export const makePtyGroup = <LocationId extends HttpApiMiddleware.AnyId, Locatio
       HttpApiEndpoint.post("pty.connectToken", "/api/pty/:ptyID/connect-token", {
         params: { ptyID: Pty.ID },
         query: LocationQuery,
-        headers: Schema.Struct({ [PTY_CONNECT_TOKEN_HEADER]: Schema.optional(Schema.String) }),
+        headers: Schema.Struct({
+          [PTY_CONNECT_TOKEN_HEADER]: Schema.optional(Schema.String).annotateKey({
+            description: `Must be ${PTY_CONNECT_TOKEN_HEADER_VALUE}; requests without it are refused.`,
+          }),
+        }),
         success: Location.response(PtyTicket.ConnectToken),
         error: [ForbiddenError, PtyNotFoundError],
       })
@@ -120,7 +124,7 @@ export const makePtyGroup = <LocationId extends HttpApiMiddleware.AnyId, Locatio
     .middleware(locationMiddleware)
     .add(
       // Query fields are decoded in the raw handler before upgrade work.
-      HttpApiEndpoint.get("pty.connect", "/api/pty/:ptyID/connect", {
+      HttpApiEndpoint.get("pty.connect", PTY_CONNECT_PATH, {
         params: { ptyID: Pty.ID },
         success: Schema.Boolean,
         error: [ForbiddenError, PtyNotFoundError, LocationNotFoundError],
@@ -134,11 +138,14 @@ export const makePtyGroup = <LocationId extends HttpApiMiddleware.AnyId, Locatio
             "x-websocket": true,
             parameters: [
               ...(operation.parameters ?? []),
-              ...["location[directory]", "cursor", PTY_CONNECT_TICKET_QUERY].map((name) => ({
-                in: "query",
-                name,
-                schema: { type: "string" },
-              })),
+              ...Object.entries({
+                "location[directory]":
+                  "Absolute path of the location directory. Omit to use the server's default location.",
+                cursor:
+                  "Output offset to replay from. Use -1 to start at the current end; omit to replay all retained output.",
+                [PTY_CONNECT_TICKET_QUERY]:
+                  "Single-use ticket from pty.connect.token, which authorizes the connection without the usual credentials.",
+              }).map(([name, description]) => ({ in: "query", name, description, schema: { type: "string" } })),
             ],
           }),
         }),

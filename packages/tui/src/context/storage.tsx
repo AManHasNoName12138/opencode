@@ -1,13 +1,16 @@
 import { batch, createContext, onCleanup, useContext, type ParentProps } from "solid-js"
 import { createStore, produce, reconcile, type Store } from "solid-js/store"
 import path from "path"
-import { mkdirSync, readFileSync, watch } from "fs"
+import { mkdirSync, readFileSync } from "fs"
 import { Flock } from "@opencode/util/flock"
 import { writeJsonAtomic } from "../util/persistence"
+import { safeWatch } from "../util/watch"
 import { useTuiApp, useTuiPaths } from "./runtime"
 
 type Options<Value extends object> = {
   readonly initial: Value
+  /** Store server-owned IDs separately for each explicit endpoint. */
+  readonly perServer?: boolean
   /** Reconcile key for arrays inside the stored value, preserving item identity across updates. Defaults to "id". */
   readonly key?: string
 }
@@ -44,7 +47,7 @@ function segment(value: string) {
   return value
 }
 
-export function createStorage(root: string, channel: string) {
+export function createStorage(root: string, channel: string, serverKey?: string) {
   const entries = new Map<string, { readonly value: Entry<object>; readonly reload: () => void }>()
   const memories = new Map<string, MemoryEntry<object>>()
   const pending = new Set<Promise<void>>()
@@ -54,7 +57,8 @@ export function createStorage(root: string, channel: string) {
 
   const storage: Storage = {
     store<Value extends object>(key: string, options: Options<Value>) {
-      const file = path.join(directory, segment(key) + ".json")
+      const suffix = options.perServer && serverKey ? "-" + segment(serverKey) : ""
+      const file = path.join(directory, segment(key) + suffix + ".json")
       const existing = entries.get(file)
       if (existing) return existing.value as Entry<Value>
 
@@ -111,26 +115,16 @@ export function createStorage(root: string, channel: string) {
   }
 
   let reloadTimer: ReturnType<typeof setTimeout> | undefined
-  let watcher: ReturnType<typeof watch> | undefined
-  try {
-    watcher = watch(directory, () => {
-      clearTimeout(reloadTimer)
-      // Atomic writes notify for the temporary file before its final rename, and some
-      // platforms coalesce the rename event. Reload after the event burst has settled.
-      reloadTimer = setTimeout(() => entries.forEach((entry) => entry.reload()), 50)
-    })
-    watcher.on("error", (error) => {
-      clearTimeout(reloadTimer)
-      watcher?.close()
-      watcher = undefined
-      console.error("Storage directory watcher failed, live-reload disabled", { directory, error })
-    })
-  } catch (error) {
-    // fs.watch throws synchronously (e.g. ENOSPC when the inotify watch limit is
-    // exhausted). Losing cross-process live-reload is recoverable; crashing the
-    // whole TUI over it is not, so degrade instead of propagating.
-    console.error("Failed to watch storage directory, live-reload disabled", { directory, error })
-  }
+  let watcher = safeWatch(directory, () => {
+    clearTimeout(reloadTimer)
+    // Atomic writes notify for the temporary file before its final rename, and some
+    // platforms coalesce the rename event. Reload after the event burst has settled.
+    reloadTimer = setTimeout(() => entries.forEach((entry) => entry.reload()), 50)
+  })
+  watcher?.on("error", () => {
+    clearTimeout(reloadTimer)
+    watcher = undefined
+  })
   return {
     storage,
     close: () => {
@@ -142,8 +136,8 @@ export function createStorage(root: string, channel: string) {
 
 const Context = createContext<Storage>()
 
-export function StorageProvider(props: ParentProps) {
-  const result = createStorage(useTuiPaths().state, useTuiApp().channel)
+export function StorageProvider(props: ParentProps<{ serverKey?: string }>) {
+  const result = createStorage(useTuiPaths().state, useTuiApp().channel, props.serverKey)
   onCleanup(result.close)
   return <Context.Provider value={result.storage}>{props.children}</Context.Provider>
 }

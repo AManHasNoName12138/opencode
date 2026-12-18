@@ -1,6 +1,6 @@
 export * as SessionStats from "./stats.js"
 
-import { DateTime, Effect, Option, Schema } from "effect"
+import { DateTime, Effect, Option, Schema, type Types } from "effect"
 import { and, eq, gte, inArray, lt, sql } from "drizzle-orm"
 import { Model } from "@opencode/schema/model"
 import { Money } from "@opencode/schema/money"
@@ -11,8 +11,9 @@ import { SessionEvent } from "@opencode/schema/session-event"
 import { ToolMode } from "@opencode/schema/session-stats"
 import { TokenUsage } from "@opencode/schema/token-usage"
 import { Database } from "../database/database.js"
+import { DatabaseBatch } from "../database/batch.js"
 import { EventTable } from "../event/sql.js"
-import { SessionMessageTable, SessionTable } from "./sql.js"
+import { SessionMessageTable, SessionPartTable, SessionTable } from "./sql.js"
 
 type Input = {
   readonly from?: number
@@ -22,12 +23,7 @@ type Input = {
   readonly tools?: ToolMode
 }
 
-type Tokens = {
-  input: number
-  output: number
-  reasoning: number
-  cache: { read: number; write: number }
-}
+type Tokens = Types.DeepMutable<TokenUsage.Info>
 
 type MessageRow = {
   sessionID: string
@@ -86,7 +82,8 @@ export const get = Effect.fn("SessionStats.get")(function* (input: Input = {}) {
   const db = (yield* Database.Service).db
   const to = input.to ?? Date.now()
   if (input.from !== undefined && input.from >= to) return yield* new InvalidRangeError({ from: input.from, to })
-  const project = input.projectID === undefined ? sql`` : sql`AND session.project_id = ${input.projectID}`
+  const projectID = input.projectID || undefined
+  const project = projectID === undefined ? sql`` : sql`AND session.project_id = ${projectID}`
   const from =
     input.from ??
     (yield* db
@@ -198,6 +195,17 @@ export const get = Effect.fn("SessionStats.get")(function* (input: Input = {}) {
             .get<ToolSummaryRow>(
               sql`
             WITH calls AS MATERIALIZED (
+              SELECT json_extract(part.data, '$.state.status') AS status
+              FROM ${SessionPartTable} AS part
+              JOIN ${SessionMessageTable} AS message ON message.id = part.message_id
+              JOIN ${SessionTable} AS session ON session.id = message.session_id
+              WHERE message.type = 'assistant'
+                AND message.time_created >= ${range.from}
+                AND message.time_created < ${range.to}
+                AND (session.fork_session_id IS NULL OR message.time_created >= session.time_created)
+                AND part.type = 'tool'
+                ${project}
+              UNION ALL
               SELECT json_extract(content.value, '$.state.status') AS status
               FROM ${SessionMessageTable} AS message
               JOIN ${SessionTable} AS session ON session.id = message.session_id,
@@ -206,6 +214,7 @@ export const get = Effect.fn("SessionStats.get")(function* (input: Input = {}) {
                 AND message.time_created >= ${range.from}
                 AND message.time_created < ${range.to}
                 AND (session.fork_session_id IS NULL OR message.time_created >= session.time_created)
+                AND json_array_length(message.data, '$.content') > 0
                 AND json_extract(content.value, '$.type') = 'tool'
                 ${project}
             )
@@ -234,6 +243,24 @@ export const get = Effect.fn("SessionStats.get")(function* (input: Input = {}) {
           .all<ToolRow>(
             sql`
           SELECT
+            json_extract(part.data, '$.name') AS name,
+            json_extract(part.data, '$.state.status') AS status,
+            CASE
+              WHEN json_extract(part.data, '$.time.completed') IS NULL THEN NULL
+              ELSE json_extract(part.data, '$.time.completed')
+                - coalesce(json_extract(part.data, '$.time.ran'), json_extract(part.data, '$.time.created'))
+            END AS duration
+          FROM ${SessionPartTable} AS part
+          JOIN ${SessionMessageTable} AS message ON message.id = part.message_id
+          JOIN ${SessionTable} AS session ON session.id = message.session_id
+          WHERE message.type = 'assistant'
+            AND message.time_created >= ${range.from}
+            AND message.time_created < ${range.to}
+            AND (session.fork_session_id IS NULL OR message.time_created >= session.time_created)
+            AND part.type = 'tool'
+            ${project}
+          UNION ALL
+          SELECT
             json_extract(content.value, '$.name') AS name,
             json_extract(content.value, '$.state.status') AS status,
             CASE
@@ -248,6 +275,7 @@ export const get = Effect.fn("SessionStats.get")(function* (input: Input = {}) {
             AND message.time_created >= ${range.from}
             AND message.time_created < ${range.to}
             AND (session.fork_session_id IS NULL OR message.time_created >= session.time_created)
+            AND json_array_length(message.data, '$.content') > 0
             AND json_extract(content.value, '$.type') = 'tool'
             ${project}
         `,
@@ -282,11 +310,15 @@ export const get = Effect.fn("SessionStats.get")(function* (input: Input = {}) {
   const ids = yield* db
     .select({ id: SessionTable.id })
     .from(SessionTable)
-    .where(input.projectID === undefined ? undefined : eq(SessionTable.project_id, input.projectID))
+    .where(projectID === undefined ? undefined : eq(SessionTable.project_id, projectID))
     .all()
     .pipe(Effect.orDie)
   const events = (yield* Effect.forEach(
-    batches(ids.map((row) => row.id)),
+    DatabaseBatch.batches(
+      ids.map((row) => row.id),
+      1,
+      3,
+    ),
     (batch) =>
       db
         .select({ data: EventTable.data })
@@ -358,16 +390,14 @@ function windows(from: number, to: number) {
   }))
 }
 
-function batches(ids: string[]) {
-  return Array.from({ length: Math.ceil(ids.length / 500) }, (_, index) => ids.slice(index * 500, (index + 1) * 500))
-}
-
+// Stored rows can predate the non-negative clamp in SessionUsage (e.g. migrated from v1), so clamp them here too.
 function rowTokens(row: MessageRow): Tokens {
+  const count = (value: number | null) => Math.max(0, value ?? 0)
   return {
-    input: row.input ?? 0,
-    output: row.output ?? 0,
-    reasoning: row.reasoning ?? 0,
-    cache: { read: row.cacheRead ?? 0, write: row.cacheWrite ?? 0 },
+    input: count(row.input),
+    output: count(row.output),
+    reasoning: count(row.reasoning),
+    cache: { read: count(row.cacheRead), write: count(row.cacheWrite) },
   }
 }
 
@@ -375,7 +405,7 @@ function emptyTokens(): Tokens {
   return { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
 }
 
-function addTokens(target: Tokens, source: Tokens) {
+function addTokens(target: Tokens, source: TokenUsage.Info) {
   target.input += source.input
   target.output += source.output
   target.reasoning += source.reasoning

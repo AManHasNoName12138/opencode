@@ -3,6 +3,7 @@ import { diagramLineGlyph } from "../core/drawing.js"
 import { orthogonalPathPoints, type DiagramDirection } from "../core/geometry.js"
 import { SpatialIndex, spatialPathClaim, spatialRectClaim } from "../core/spatial.js"
 import { diagramTextWidth, splitDiagramLines } from "../core/text.js"
+import { DiagramLayoutError } from "../diagnostics.js"
 import type { StateDiagramBoxBounds as BoxBounds, StateDiagramNoteBounds } from "./layout.js"
 import { stateDiagramNoteConnector } from "./note.js"
 import {
@@ -1348,9 +1349,10 @@ function placeStateTransitionLabels(
           const dy = distance - Math.abs(dx)
           for (const candidateY of dy === 0 ? [y] : [y - dy, y + dy]) {
             const candidateX = x + dx
-            if (!isClear(candidateX, candidateY)) continue
+            // Reject by path distance before isClear: it is far cheaper and rules out most of the spiral.
             const pathDistance = labelDistanceToPath(candidateX, candidateY, width, plan.label!.lines.length, plan.path)
             if (pathDistance < 2 || pathDistance > 8) continue
+            if (!isClear(candidateX, candidateY)) continue
             x = candidateX
             y = candidateY
             break search
@@ -1372,7 +1374,7 @@ function placeStateTransitionLabels(
         }
       }
     }
-    if (!isClear(x, y)) throw new Error(`Transition ${endpointKey} has no clear label position`)
+    if (!isClear(x, y)) throw new DiagramLayoutError(`Transition ${endpointKey} has no clear label position`)
 
     space = space.add(labelClaim(x, y))
     placed.set(planIndex, { ...plan, label: { ...plan.label, x, y } })

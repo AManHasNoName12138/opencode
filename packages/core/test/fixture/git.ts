@@ -10,25 +10,60 @@ import { tmpdir } from "./tmpdir"
 
 const exec = promisify(execFile)
 
+// Appended to the new repository's own config instead of running one `git config` process per key, which costs
+// tens of milliseconds each on Windows. Repositories created by production code still have no identity.
+const repositoryConfig = `[core]
+	fsmonitor = false
+[commit]
+	gpgsign = false
+[user]
+	email = test@opencode.test
+	name = Test
+`
+
+export async function initGit(directory: string, ...args: string[]) {
+  await $`git init ${args} ${directory}`.quiet()
+  await fs.appendFile(path.join(directory, ".git", "config"), repositoryConfig)
+}
+
+let remoteTemplate: Promise<{ readonly root: string; readonly originUrl: string }> | undefined
+
+function getRemoteTemplate() {
+  if (!remoteTemplate) {
+    remoteTemplate = (async () => {
+      const dir = await tmpdir("opencode-git-remote-tpl-")
+      const origin = path.join(dir.path, "origin.git")
+      const source = path.join(dir.path, "source")
+      const originUrl = pathToFileURL(origin).href
+      await git(dir.path, "init", "--bare", origin)
+      await initGit(source)
+      await fs.writeFile(path.join(source, "README.md"), "one\n")
+      await git(source, "add", "README.md")
+      await git(source, "commit", "-m", "initial")
+      await git(source, "branch", "-M", "main")
+      await git(source, "remote", "add", "origin", originUrl)
+      await git(source, "push", "-u", "origin", "main")
+      await git(dir.path, "--git-dir", origin, "symbolic-ref", "HEAD", "refs/heads/main")
+      return { root: dir.path, originUrl }
+    })()
+  }
+  return remoteTemplate
+}
+
 export async function gitRemote(root: string) {
+  const tpl = await getRemoteTemplate()
   const origin = path.join(root, "origin.git")
   const source = path.join(root, "source")
-  await git(root, "init", "--bare", origin)
-  await git(root, "init", source)
-  await git(source, "config", "user.email", "test@example.com")
-  await git(source, "config", "user.name", "Test")
-  await fs.writeFile(path.join(source, "README.md"), "one\n")
-  await git(source, "add", "README.md")
-  await git(source, "commit", "-m", "initial")
-  await git(source, "branch", "-M", "main")
-  await git(source, "remote", "add", "origin", pathToFileURL(origin).href)
-  await git(source, "push", "-u", "origin", "main")
-  await git(root, "--git-dir", origin, "symbolic-ref", "HEAD", "refs/heads/main")
+  await fs.cp(tpl.root, root, { recursive: true })
+  const remote = pathToFileURL(origin).href
+  const cfgPath = path.join(source, ".git", "config")
+  const cfg = await fs.readFile(cfgPath, "utf8")
+  await fs.writeFile(cfgPath, cfg.replace(tpl.originUrl, remote))
   return {
     root,
     source,
-    remote: pathToFileURL(origin).href,
-    reference: { ...Repository.parseRemote("owner/repo"), remote: pathToFileURL(origin).href },
+    remote,
+    reference: { ...Repository.parseRemote("owner/repo"), remote },
   }
 }
 
@@ -48,11 +83,7 @@ export function read(file: string) {
 }
 
 export async function initRepo(directory: string) {
-  await $`git init`.cwd(directory).quiet()
-  await $`git config core.fsmonitor false`.cwd(directory).quiet()
-  await $`git config commit.gpgsign false`.cwd(directory).quiet()
-  await $`git config user.email test@opencode.test`.cwd(directory).quiet()
-  await $`git config user.name Test`.cwd(directory).quiet()
+  await initGit(directory)
   await $`git commit --allow-empty -m root`.cwd(directory).quiet()
 }
 

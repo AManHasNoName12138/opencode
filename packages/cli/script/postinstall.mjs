@@ -15,7 +15,14 @@ if (!command) throw new Error("OpenCode package does not declare a binary")
 const sourceCommand = packageJson.opencodeSourceBinary ?? command
 
 const platform = { darwin: "darwin", linux: "linux", win32: "windows" }[os.platform()] ?? os.platform()
-const arch = { x64: "x64", arm64: "arm64", arm: "arm" }[os.arch()] ?? os.arch()
+const nodeArch = { x64: "x64", arm64: "arm64", arm: "arm" }[os.arch()] ?? os.arch()
+// x64 Node runs emulated on Windows ARM64, but PROCESSOR_IDENTIFIER still names the host CPU.
+const arch =
+  platform === "windows" && nodeArch === "x64" && process.env.PROCESSOR_IDENTIFIER?.startsWith("ARM")
+    ? "arm64"
+    : nodeArch
+// Windows cannot spawn npm's .cmd shim directly, so reuse the npm CLI that runs this script.
+const npm = process.env.npm_execpath?.endsWith("npm-cli.js") ? [process.execPath, process.env.npm_execpath] : ["npm"]
 const sourceBinary = platform === "windows" ? `${sourceCommand}.exe` : sourceCommand
 const targetBinary = path.resolve(directory, packageJson.bin[command])
 const dependencies = packageJson.optionalDependencies ?? {}
@@ -95,7 +102,10 @@ function packageNames() {
           ? [`${base}-baseline`, base]
           : [base, `${base}-baseline`]
         : [base]
-  return names.filter((name) => dependencies[name])
+  // Windows 11 on ARM64 can still run the x64 binary under emulation when the native one fails.
+  const x64 = base.replace(/-arm64$/, "-x64")
+  const emulated = platform === "windows" && arch === "arm64" ? [`${x64}-baseline`, x64] : []
+  return [...names, ...emulated].filter((name) => dependencies[name])
 }
 
 function copyBinary(source) {
@@ -127,12 +137,15 @@ function installPackage(name) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-install-"))
   try {
     const result = childProcess.spawnSync(
-      "npm",
+      npm[0],
       [
+        ...npm.slice(1),
         "install",
         "--ignore-scripts",
         "--no-save",
         "--loglevel=error",
+        // npm rejects a package built for another CPU, such as arm64 under emulated x64 Node, unless forced.
+        ...(name.includes(`-${platform}-${nodeArch}`) ? [] : ["--force"]),
         "--prefix",
         temp,
         `${name}@${dependencies[name]}`,
@@ -156,7 +169,33 @@ function verifyBinary() {
   )
 }
 
+// Bun, which runs OpenCode, cannot start without these, so every binary would crash with "Illegal instruction".
+function missingCpuFeatures() {
+  if (arch !== "x64") return
+  if (platform === "linux") {
+    try {
+      const flags = fs
+        .readFileSync("/proc/cpuinfo", "utf8")
+        .split("\n")
+        .find((line) => line.startsWith("flags"))
+        ?.split(/\s+/)
+      if (flags && !(flags.includes("sse4_2") && flags.includes("popcnt")))
+        return "SSE4.2 and POPCNT (Intel Nehalem, AMD Bulldozer or newer)"
+    } catch {}
+    return
+  }
+  if (platform === "darwin") {
+    const result = childProcess.spawnSync("sysctl", ["-n", "hw.optional.avx1_0"], { encoding: "utf8", timeout: 1500 })
+    if (result.status === 0 && (result.stdout || "").trim() === "0") return "AVX (Intel Sandy Bridge or newer)"
+  }
+}
+
 function main() {
+  const missing = missingCpuFeatures()
+  if (missing)
+    throw new Error(
+      `This CPU is not supported: OpenCode needs an x86-64 CPU with ${missing}. See https://opencode.ai/docs/troubleshooting#illegal-instruction-at-startup`,
+    )
   const names = packageNames()
   for (const name of names) {
     try {

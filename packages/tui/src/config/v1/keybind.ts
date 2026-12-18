@@ -98,8 +98,8 @@ export const Definitions = {
   session_fork: keybind("none", "Fork session from message"),
   session_rename: keybind("ctrl+r", "Rename session"),
   session_delete: keybind("ctrl+d", "Delete session"),
-  session_share: keybind("none", "Share current session"),
-  session_unshare: keybind("none", "Unshare current session"),
+  session_share: keybind("none", "Deprecated: session sharing was removed"),
+  session_unshare: keybind("none", "Deprecated: session sharing was removed"),
   session_interrupt: keybind("escape", "Interrupt current session"),
   session_background: keybind("ctrl+b", "Background blocking session tools"),
   session_compact: keybind("<leader>c", "Compact the session"),
@@ -444,10 +444,11 @@ export function parse(keybinds: KeybindOverrides): Keybinds {
   const invalid = unknownKeys(keybinds)
   if (invalid.length) throw new Error(`Unrecognized keybind${invalid.length === 1 ? "" : "s"}: ${invalid.join(", ")}`)
   return Object.fromEntries(
-    Object.entries(Definitions).map(([name, item]) => [
-      name,
-      decodeBindingValue(keybinds[name as KeybindName] ?? item.default),
-    ]),
+    Object.entries(Definitions).map(([name, item]) => {
+      const value = decodeBindingValue(keybinds[name as KeybindName] ?? item.default)
+      // "none" inside an array disables that entry instead of becoming the key sequence n-o-n-e.
+      return [name, Array.isArray(value) ? value.filter((entry) => entry !== "none") : value]
+    }),
   ) as Keybinds
 }
 

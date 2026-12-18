@@ -1,6 +1,9 @@
+import { httpApi } from "../../api-internal.js"
 import { ToolDefinition, type JsonSchema, type LanguageModel, type LLMRequest } from "../../schema/index.js"
 import { isRecord } from "../../utils/record.js"
 import { GeminiJsonSchema } from "./gemini-json-schema.js"
+
+const { SCHEMA_MAPS, VALUES, mapValues } = GeminiJsonSchema
 
 const tupleItemsSchema = (items: ReadonlyArray<unknown>) => {
   const projected = items.map(moonshotNode)
@@ -27,10 +30,16 @@ const moonshotNode = (schema: unknown): unknown => {
   return Object.fromEntries([
     ...(type === undefined ? [] : [["type", type]]),
     ...Object.entries(schema).flatMap(([key, value]) => {
-      if (key === "items" && Array.isArray(value)) return [[key, tupleItemsSchema(value)]]
+      if (VALUES.has(key)) return [[key, value]]
+      if (SCHEMA_MAPS.has(key) && isRecord(value)) return [[key, mapValues(value, moonshotNode)]]
+      if (key === "items") {
+        if (Array.isArray(schema.prefixItems)) return []
+        if (Array.isArray(value)) return [[key, tupleItemsSchema(value)]]
+      }
       if (key === "prefixItems") {
-        if ("items" in schema) return []
-        return [["items", tupleItemsSchema(Array.isArray(value) ? value : [])]]
+        if (!Array.isArray(value)) return "items" in schema ? [] : [["items", {}]]
+        const rest = isRecord(schema.items) ? [schema.items] : Array.isArray(schema.items) ? schema.items : []
+        return [["items", tupleItemsSchema([...value, ...rest])]]
       }
       if (key === "unevaluatedItems") return []
       return [[key, moonshotNode(value)]]
@@ -42,9 +51,6 @@ const moonshot = (schema: JsonSchema): JsonSchema => {
   const projected = moonshotNode(schema)
   return isRecord(projected) ? projected : {}
 }
-
-const openAI = (schema: JsonSchema): JsonSchema => schema
-const responses = openAI
 
 const gemini = GeminiJsonSchema.normalize
 
@@ -80,9 +86,11 @@ const objectRoot = (schema: JsonSchema): JsonSchema => {
 // endpoints get the same handling.
 const modelCompatibility = (schema: JsonSchema, model: LanguageModel): JsonSchema => {
   const root = objectRoot(schema)
+  const api = httpApi(model)
   switch (
     model.compatibility?.sanitizer ??
-    model.route.sanitizer ??
+    // An API from `Api.make` converts tool schemas itself.
+    (api === undefined ? "none" : api.protocol.sanitizer) ??
     MODEL_NAMES.find(([name]) => name.test(model.id))?.[1]
   ) {
     case "gemini":
@@ -106,7 +114,5 @@ const tools = (entries: LLMRequest["tools"], model: LanguageModel): LLMRequest["
 export const ToolSchemaProjection = {
   gemini,
   moonshot,
-  openAI,
-  responses,
   tools,
 } as const

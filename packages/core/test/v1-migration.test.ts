@@ -3,18 +3,26 @@ import { SqliteClient } from "@effect/sql-sqlite-bun"
 import { EffectDrizzleSqlite } from "@opencode/core/database/drizzle"
 import { Database } from "@opencode/core/database/database"
 import { DatabaseMigration } from "@opencode/core/database/migration"
+import { migrations } from "@opencode/core/database/migration.gen"
 import { V1Migration } from "@opencode/core/database/v1-migration"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionSchema } from "@opencode/core/session/schema"
-import { SessionTable } from "@opencode/core/session/sql"
+import { SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
+import { SessionHistory } from "@opencode/core/session/history"
 import { Project } from "@opencode/core/project"
+import { Agent } from "@opencode/schema/agent"
 import { ProjectTable } from "@opencode/core/project/sql"
 import { AbsolutePath } from "@opencode/core/schema"
+import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
+import { LayerNode } from "@opencode/util/effect/layer-node"
+import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
 import { Effect, Fiber, Layer, Logger, Schedule, Schema, Scope } from "effect"
 import { eq, sql } from "drizzle-orm"
 import type { SqlClient } from "effect/sql/SqlClient"
 import { tmpdir } from "./fixture/tmpdir"
+import { initRepo } from "./fixture/git"
+import fs from "fs/promises"
 import path from "path"
 
 const makeDb = EffectDrizzleSqlite.makeWithDefaults()
@@ -60,6 +68,7 @@ const session = (
   model: null,
   time_created: 1,
   time_updated: 2,
+  time_busy: null,
   time_idle: null,
   time_viewed: null,
   idle_outcome: null,
@@ -337,8 +346,8 @@ describe("V1Migration.transformSession", () => {
       agent: "build",
       model: { id: "model", providerID: "provider", variant: "fast" },
       content: [
-        { type: "text", text: "", state: { separator: true } },
-        { type: "reasoning", text: "think", state: { provider: 1 }, time: { created: 21, completed: 22 } },
+        { type: "text", text: "", native: { separator: true } },
+        { type: "reasoning", text: "think", native: { provider: 1 }, time: { created: 21, completed: 22 } },
       ],
       snapshot: { start: "snap_start", end: "snap_end", files: ["a.ts", "b.ts", "c.ts"] },
       finish: "stop",
@@ -430,7 +439,7 @@ describe("V1Migration.transformSession", () => {
     })
     expect(content[2]).toMatchObject({
       id: "completed",
-      providerState: { provider: true },
+      native: { provider: true },
       state: {
         status: "completed",
         content: [
@@ -505,7 +514,7 @@ describe("V1Migration.transformSession", () => {
           "The following tools were renamed and must be called by their new names: `bash` is now `shell`; `task` is now `subagent`; `apply_patch` is now `patch`.",
           "The `subagent` tool takes `agent` instead of `subagent_type` and `sessionID` instead of `task_id`.",
           "The `read` tool now takes `path` instead of `filePath`.",
-          "The `todowrite` tool is no longer available and must not be called.",
+          "The `todowrite` tool is no longer available by default. Only call it if it is in your tool list.",
         ].join("\n\n"),
         time: { created: 20 },
       },
@@ -651,7 +660,7 @@ describe("V1Migration.transformSession", () => {
       id: compact.id,
       time_created: 3,
       time_updated: 6,
-      data: { status: "completed", reason: "manual", summary: "summary", recent: "" },
+      data: { status: "completed", reason: "manual", summary: "summary" },
     })
   })
 
@@ -661,7 +670,7 @@ describe("V1Migration.transformSession", () => {
     const compact = user("msg_000000000027aaaaaaaaaaaaaa", {}, 3)
     const summary = assistant("msg_000000000028aaaaaaaaaaaaaa", compact.id, { summary: true }, 4)
     const existing = session({
-      agent: "existing",
+      agent: Agent.ID.make("existing"),
       model: { id: "existing-model", providerID: "existing-provider", variant: "existing" },
     })
     const result = transform(
@@ -677,9 +686,10 @@ describe("V1Migration.transformSession", () => {
     expect(result.messages[2].data).toMatchObject({
       reason: "auto",
       summary: "summary",
-      recent: "[User]: question\n\n[Assistant]: answer",
+      metadata: { recent: "[User]: question\n\n[Assistant]: answer" },
     })
-    expect(result.session.agent).toBe("existing")
+    expect(result.messages[2].data).not.toHaveProperty("recent")
+    expect(result.session.agent).toBe(Agent.ID.make("existing"))
     expect(result.session.model).toEqual(existing.model)
   })
 
@@ -721,7 +731,7 @@ describe("V1Migration.transformSession", () => {
       },
     ])
     expect(result.session).toEqual({
-      agent: "review",
+      agent: Agent.ID.make("review"),
       model: { id: "m2", providerID: "p2", variant: "default" },
       cost: 7,
       tokens_input: 8,
@@ -876,15 +886,111 @@ describe("V1Migration database workflow", () => {
     `)
   })
 
-  const database = <A, E>(effect: Effect.Effect<A, E, Database.Service | Global.Service | Scope.Scope>) =>
+  const database = <A, E>(
+    effect: Effect.Effect<A, E, Database.Service | Global.Service | Scope.Scope | Project.Service | FSUtil.Service>,
+  ) =>
     run(
       Effect.gen(function* () {
         const db = yield* makeDb
         yield* DatabaseMigration.apply(db)
         yield* createLegacyTables(db)
-        return yield* effect.pipe(Effect.provideService(Database.Service, { db }))
+        return yield* effect.pipe(
+          Effect.provide(
+            AppNodeBuilder.build(LayerNode.group([Project.node, Database.node, FSUtil.node]), [
+              Database.node.replace(Layer.succeed(Database.Service, { db })),
+            ]),
+          ),
+        )
       }),
     )
+
+  test.each(["fresh", "resume", "overlap"])(
+    "keeps V1 API history alongside legacy sessions through upgrade (%s)",
+    async (scenario) => {
+      await run(
+        Effect.gen(function* () {
+          const db = yield* makeDb
+          // The last migration shipped in 1.19.3, before session and session_v2 split.
+          yield* DatabaseMigration.applyOnly(
+            db,
+            migrations.filter((m) => m.id <= "20260622202450_simplify_session_input"),
+          )
+          yield* db.run(sql`
+          INSERT INTO project (id, worktree, time_created, time_updated, sandboxes)
+          VALUES ('repo', '/repo', 1, 2, '[]')
+        `)
+          yield* db.run(sql`
+          INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated)
+          VALUES ('ses_api', 'repo', 'api', '/repo', 'API', '1.19.3', 1, 5),
+                 ('ses_old', 'repo', 'old', '/repo', 'Legacy', '1.19.3', 1, 5)
+        `)
+          yield* db.run(sql`
+          INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+          VALUES ('msg_api1', 'ses_api', 'user', 3, 1, 1, '{"text":"hello","time":{"created":1}}'),
+                 ('msg_api2', 'ses_api', 'assistant', 7, 2, 3,
+                   '{"agent":"build","model":{"id":"test","providerID":"test"},"content":[{"id":"p1","type":"text","text":"world"}],"time":{"created":2,"completed":3}}')
+        `)
+          yield* db.run(sql`INSERT INTO event_sequence (aggregate_id, seq) VALUES ('ses_api', 9)`)
+          // A session with legacy history must still rebuild from message/part, not its stale projection.
+          const legacy = user("msg_v1")
+          const text = part("prt_v1", legacy.id, { type: "text", text: "legacy" })
+          yield* db.run(sql`
+          INSERT INTO message (id, session_id, time_created, time_updated, data)
+          VALUES (${legacy.id}, 'ses_old', 10, 11, ${legacy.data})
+        `)
+          yield* db.run(sql`
+          INSERT INTO part (id, message_id, session_id, time_created, time_updated, data)
+          VALUES (${text.id}, ${legacy.id}, 'ses_old', 10, 11, ${text.data})
+        `)
+          yield* db.run(sql`
+          INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+          VALUES ('msg_stale', 'ses_old', 'user', 0, 1, 1, '{"text":"stale","time":{"created":1}}')
+        `)
+          yield* DatabaseMigration.apply(db)
+          // opencode-next.db can populate the same session before V1's rows are imported.
+          if (scenario === "overlap") {
+            yield* db.run(sql`
+              INSERT INTO session_v2 (id, project_id, slug, directory, title, version, time_created, time_updated)
+              VALUES ('ses_api', 'repo', 'api', '/repo', 'Existing', '2', 1, 5)
+            `)
+            yield* db.run(sql`
+              INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+              VALUES ('msg_api1', 'ses_api', 'user', 3, 1, 1, '{"text":"existing","time":{"created":1}}')
+            `)
+          }
+          const migrate = V1Migration.run().pipe(
+            Effect.provide(
+              AppNodeBuilder.build(LayerNode.group([Project.node, Database.node, FSUtil.node]), [
+                Database.node.replace(Layer.succeed(Database.Service, { db })),
+              ]),
+            ),
+          )
+          if (scenario === "resume") {
+            yield* db.run(sql`
+            CREATE TRIGGER stop_import BEFORE INSERT ON session_message
+            WHEN NEW.id = 'msg_api2' BEGIN SELECT RAISE(ABORT, 'interrupted'); END
+          `)
+            expect((yield* Effect.exit(migrate))._tag).toBe("Failure")
+            yield* db.run(sql`DROP TRIGGER stop_import`)
+          }
+          expect(yield* migrate).toEqual({ status: "completed" })
+
+          const rows = yield* db.select().from(SessionMessageTable).orderBy(SessionMessageTable.seq).all()
+          expect(rows.map((row) => row.seq)).toEqual([0, 3, 7])
+          expect(rows.map(SessionHistory.decodeMessageRowSync)).toMatchObject([
+            { type: "user", text: "legacy" },
+            { type: "user", text: scenario === "overlap" ? "existing" : "hello" },
+            { type: "assistant", content: [{ type: "text", text: "world" }] },
+          ])
+          expect(yield* db.get(sql`SELECT seq FROM event_sequence WHERE aggregate_id = 'ses_api'`)).toEqual({ seq: 9 })
+          expect(
+            yield* db.get(sql`SELECT 1 FROM sqlite_master WHERE name = 'migration_v1_api_message'`),
+          ).toBeUndefined()
+          expect(yield* db.all(sql`PRAGMA foreign_key_check`)).toEqual([])
+        }),
+      )
+    },
+  )
 
   test("reports required and completed status and completes an empty database idempotently", async () => {
     await database(
@@ -1119,13 +1225,46 @@ describe("V1Migration database workflow", () => {
     )
   })
 
-  test("reassigns V1 sessions whose projects are missing to the global project", async () => {
+  test.each([
+    { worktree: "/repo", directory: ".", expected: "/repo" },
+    { worktree: "/repo", directory: "src", expected: "/repo" },
+    { worktree: "C:/repo", directory: ".", expected: "C:/repo" },
+    { worktree: "//server/share/repo", directory: ".", expected: "//server/share/repo" },
+    { worktree: "/repo", directory: "C:/other", expected: "C:/other" },
+    { worktree: "/repo", directory: "//server/share/other", expected: "//server/share/other" },
+    { worktree: "/repo", directory: "", expected: "" },
+    { worktree: "relative", directory: ".", expected: "" },
+  ])("migrates $directory in $worktree", async (input) => {
+    await database(
+      Effect.gen(function* () {
+        const { db } = yield* Database.Service
+        yield* db.run(sql`
+          INSERT INTO project (id, worktree, time_created, time_updated, sandboxes)
+          VALUES ('saved-project', ${input.worktree}, 1, 2, '[]')
+        `)
+        yield* db.run(sql`
+          INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated)
+          VALUES ('ses_test', 'saved-project', 'test', ${input.directory}, 'Test', '1', 1, 2)
+        `)
+
+        expect(yield* V1Migration.run()).toEqual({ status: "completed" })
+        expect(yield* db.get(sql`SELECT directory FROM session_v2 WHERE id = 'ses_test'`)).toEqual({
+          directory: input.expected,
+        })
+        expect(yield* db.get(sql`SELECT directory FROM session WHERE id = 'ses_test'`)).toEqual({
+          directory: input.directory,
+        })
+      }),
+    )
+  })
+
+  test.each(["/tmp/orphan", "."])("reassigns V1 sessions with missing projects and directory %s", async (directory) => {
     await database(
       Effect.gen(function* () {
         const { db } = yield* Database.Service
         const global = yield* Global.Service
         yield* db.run(
-          sql`INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated) VALUES ('ses_orphan', 'missing-project', 'orphan', '/tmp/orphan', 'Orphan', '1', 1, 2)`,
+          sql`INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated) VALUES ('ses_orphan', 'missing-project', 'orphan', ${directory}, 'Orphan', '1', 1, 2)`,
         )
 
         expect(yield* V1Migration.run()).toEqual({ status: "completed" })
@@ -1135,9 +1274,72 @@ describe("V1Migration database workflow", () => {
         expect(yield* db.get(sql`SELECT worktree FROM project WHERE id = 'global'`)).toEqual({
           worktree: path.parse(global.data).root,
         })
+        expect(yield* db.get(sql`SELECT directory FROM session_v2 WHERE id = 'ses_orphan'`)).toEqual({
+          directory: directory === "." ? path.parse(global.data).root.replaceAll("\\", "/") : directory,
+        })
         expect(yield* db.get(sql`SELECT value FROM kv WHERE key = 'migration.v1-v2'`)).toEqual({
           value: '{"phase":"completed"}',
         })
+      }),
+    )
+  })
+
+  test("attributes V1 global sessions to the V2 project of their directory", async () => {
+    await using tmp = await tmpdir()
+    const plain = path.join(tmp.path, "plain")
+    const nested = path.join(plain, "nested")
+    const repo = path.join(tmp.path, "repo")
+    const missing = path.join(tmp.path, "missing")
+    await fs.mkdir(nested, { recursive: true })
+    await fs.mkdir(path.join(repo, "pkg", "a"), { recursive: true })
+    await initRepo(repo)
+    await database(
+      Effect.gen(function* () {
+        const { db } = yield* Database.Service
+        const projects = yield* Project.Service
+        yield* db.run(
+          sql`INSERT INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES ('global', '/', 1, 2, '[]')`,
+        )
+        yield* Effect.forEach(
+          [
+            { id: "ses_plain", project: "global", directory: plain },
+            { id: "ses_nested", project: "global", directory: nested },
+            { id: "ses_repo", project: "global", directory: path.join(repo, "pkg", "a") },
+            { id: "ses_missing", project: "global", directory: missing },
+            { id: "ses_orphan", project: "missing-project", directory: plain },
+            { id: "ses_imported", project: "global", directory: plain },
+          ],
+          (input) =>
+            db.run(sql`
+              INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated)
+              VALUES (${input.id}, ${input.project}, ${input.id}, ${input.directory}, 'Test', '1', 1, 2)
+            `),
+        )
+        yield* db.run(sql`
+          INSERT INTO session_v2 (id, project_id, slug, directory, title, version, time_created, time_updated)
+          VALUES ('ses_imported', 'global', 'ses_imported', ${plain}, 'Kept', '1', 1, 2)
+        `)
+
+        expect(yield* V1Migration.run()).toEqual({ status: "completed" })
+        // New owners take their recency from the V1 session instead of the import time.
+        expect(
+          yield* db.all(sql`SELECT time_active FROM project WHERE id NOT IN ('global', 'missing-project')`),
+        ).toEqual([{ time_active: 2 }, { time_active: 2 }, { time_active: 2 }])
+        // Resolve after the import, since runtime resolution persists the projects it finds.
+        const owners = {
+          plain: yield* projects.resolve(AbsolutePath.make(plain)),
+          nested: yield* projects.resolve(AbsolutePath.make(nested)),
+          repo: yield* projects.resolve(AbsolutePath.make(repo)),
+        }
+        expect(owners.repo.vcs?.type).toBe("git")
+        expect(yield* db.all(sql`SELECT id, project_id, path, title FROM session_v2 ORDER BY id`)).toEqual([
+          { id: "ses_imported", project_id: "global", path: null, title: "Kept" },
+          { id: "ses_missing", project_id: "global", path: null, title: "Test" },
+          { id: "ses_nested", project_id: owners.nested.id, path: "", title: "Test" },
+          { id: "ses_orphan", project_id: owners.plain.id, path: "", title: "Test" },
+          { id: "ses_plain", project_id: owners.plain.id, path: "", title: "Test" },
+          { id: "ses_repo", project_id: owners.repo.id, path: "pkg/a", title: "Test" },
+        ])
       }),
     )
   })

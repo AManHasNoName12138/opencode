@@ -9,7 +9,7 @@ import { decide, fallback, headers, probeResult, same } from "../service-probe.j
 export * from "../service.js"
 export { headers }
 /** Contents of the local service registration file. */
-export type Info = import("../service.js").Info
+export type Info = typeof Info.Type
 
 // Find, start, and stop the local opencode background service.
 //
@@ -163,8 +163,7 @@ const registered = Effect.fnUntraced(function* (file?: string, timeout?: number)
   return { info, ...(yield* Effect.promise(() => probeResult(info, timeout))) }
 })
 
-// 50ms cadence bounded at ~5s, shared by stop escalation and each ensure
-// discovery window.
+// 50ms cadence bounded by the service's shutdown deadline, for stop escalation.
 const poll = (timing: EnsureTiming) =>
   Schedule.max([Schedule.spaced(timing.stopPollInterval), Schedule.recurs(timing.stopPollAttempts)])
 

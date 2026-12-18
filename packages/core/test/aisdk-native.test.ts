@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { AISDKNative } from "@opencode/core/aisdk-native"
+import { Provider } from "@opencode/core/provider"
 
 function map(
   packageName: string,
@@ -16,11 +17,45 @@ function map(
     package: `aisdk:${packageName}`,
     settings: { ...settings },
   }
-  AISDKNative.rewrite(target, { specifier: target.package, providerID, modelID })
+  AISDKNative.rewrite(target, { builtins: Provider.builtinPackages, specifier: target.package, providerID, modelID })
   return target.package?.startsWith("aisdk:") ? undefined : target
 }
 
 describe("AISDKNative", () => {
+  test.each([
+    { specifier: "aisdk:constructor", providerID: "test-provider" },
+    { specifier: "aisdk:toString", providerID: "test-provider" },
+    { specifier: "aisdk:__proto__", providerID: "test-provider" },
+    { specifier: "constructor", providerID: "test-provider" },
+    { specifier: "aisdk:toString", providerID: "cloudflare-ai-gateway" },
+    { specifier: "toString", providerID: "cloudflare-ai-gateway" },
+    { specifier: "aisdk:name", providerID: "constructor" },
+    { specifier: "name", providerID: "constructor" },
+    { specifier: "aisdk:@ai-sdk/openai", providerID: "toString", expected: "@opencode/ai/providers/openai" },
+    {
+      specifier: "aisdk:@ai-sdk/openai",
+      providerID: "cloudflare-ai-gateway",
+      expected: "@opencode/ai/providers/cloudflare-ai-gateway",
+    },
+    {
+      specifier: "@opencode/ai/providers/google-vertex-chat",
+      providerID: "test-provider",
+      expected: "@opencode/ai/providers/google-vertex/chat",
+    },
+  ])(
+    "parses $specifier for $providerID without inherited package lookups",
+    ({ specifier, providerID, expected = specifier }) => {
+      const target: { package?: string; settings: Record<string, unknown> } = { package: specifier, settings: {} }
+      AISDKNative.rewrite(target, { builtins: Provider.builtinPackages, specifier, providerID, modelID: "test-model" })
+      expect(target.package).toBe(expected)
+      if (AISDKNative.isAISDK(specifier)) {
+        expect(AISDKNative.native(AISDKNative.packageName(specifier), { providerID })).toBe(
+          expected === specifier ? undefined : expected,
+        )
+      }
+    },
+  )
+
   test("keeps Cloudflare AI Gateway models on its native gateway package", () => {
     for (const packageName of [
       "ai-gateway-provider",
@@ -139,25 +174,6 @@ describe("AISDKNative", () => {
     }
   })
 
-  test("maps Google Vertex settings to the native provider", () => {
-    expect(
-      map("@ai-sdk/google-vertex", {
-        project: "project",
-        location: "us-central1",
-        labels: { environment: "test" },
-        thinkingConfig: { thinkingLevel: "high" },
-      }),
-    ).toEqual({
-      package: "@opencode/ai/providers/google-vertex",
-      settings: {
-        project: "project",
-        location: "us-central1",
-        labels: { environment: "test" },
-        thinkingConfig: { thinkingLevel: "high" },
-      },
-    })
-  })
-
   test("maps supported Mistral settings and request overlays to the native provider", () => {
     expect(
       map("@ai-sdk/mistral", {
@@ -225,6 +241,47 @@ describe("AISDKNative", () => {
       package: "@opencode/ai/providers/amazon-bedrock/mantle/chat",
       settings: { region: "us-east-1" },
     })
+    expect(
+      map("@ai-sdk/amazon-bedrock/mantle", { region: "us-east-1", profile: "sso" }, "anthropic.claude-opus-4-8"),
+    ).toEqual({
+      package: "@opencode/ai/providers/amazon-bedrock/mantle/messages",
+      settings: { region: "us-east-1", profile: "sso" },
+    })
+  })
+
+  test("translates settings for every bundled native package named in config", () => {
+    const rewrite = (specifier: string, settings: Record<string, unknown>, modelID = "test-model") => {
+      const target: { package?: string; settings?: Record<string, unknown>; headers?: Record<string, string> } = {
+        package: specifier,
+        settings,
+      }
+      AISDKNative.rewrite(target, {
+        builtins: Provider.builtinPackages,
+        specifier,
+        providerID: "test-provider",
+        modelID,
+      })
+      return target
+    }
+
+    for (const specifier of Provider.builtinPackages)
+      expect(rewrite(specifier, { headers: { "x-test": "value" } }).headers).toEqual({ "x-test": "value" })
+    expect(
+      rewrite("@opencode/ai/providers/amazon-bedrock/mantle", { bearerToken: "token" }, "anthropic.claude-opus-4-8"),
+    ).toMatchObject({
+      package: "@opencode/ai/providers/amazon-bedrock/mantle/messages",
+      settings: { apiKey: "token" },
+    })
+    expect(rewrite("@opencode/ai/providers/amazon-bedrock-mantle", {}, "openai.gpt-oss-120b").package).toBe(
+      "@opencode/ai/providers/amazon-bedrock/mantle/chat",
+    )
+    for (const name of ["chat", "responses", "interactions", "mistral"])
+      expect(rewrite(`@opencode/ai/providers/google-vertex-${name}`, {}).package).toBe(
+        `@opencode/ai/providers/google-vertex/${name}`,
+      )
+    expect(rewrite("@opencode/ai/providers/azure", { useCompletionUrls: true }).package).toBe(
+      "@opencode/ai/providers/azure/chat",
+    )
   })
 
   test("maps Azure deployments and settings to native routes", () => {
@@ -494,22 +551,6 @@ describe("AISDKNative", () => {
         settings: { thinkingConfig },
       })
     }
-  })
-
-  test("maps Google request options without thinking settings", () => {
-    expect(
-      map("@ai-sdk/google", {
-        cachedContent: "cachedContents/example",
-        safetySettings: [{ category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" }],
-        serviceTier: "future-tier",
-      }),
-    ).toMatchObject({
-      settings: {
-        cachedContent: "cachedContents/example",
-        safetySettings: [{ category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" }],
-        serviceTier: "future-tier",
-      },
-    })
   })
 
   test("maps Vertex Gemini settings to the native Gemini route", () => {

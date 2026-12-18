@@ -3,12 +3,16 @@ export * as PtyHandoff from "./pty-handoff.js"
 import type { PersistentPty } from "@opencode/schema/persistent-pty"
 import { readFile, rename, rm, writeFile } from "node:fs/promises"
 import type { Info } from "./service.js"
+import { headers } from "./service-probe.js"
 
 type Sidecar = {
   readonly source: Pick<Info, "id" | "pid" | "url">
   readonly handoff: PersistentPty.Handoff | null
   readonly expiresAt: number
 }
+
+/** The handoff saves running Code Mode scripts before it answers, so allow a little longer than a regular request. */
+const HANDOFF_TIMEOUT = 3_000
 
 /**
  * Publish the ticket before stopping its owner so every replacement contender can adopt it.
@@ -20,19 +24,22 @@ export async function prepare(file: string, info: Info, timeout: number) {
   const { OpenCode } = await import("./promise/index.js")
   const client = OpenCode.make({
     baseUrl: info.url,
-    headers:
-      info.password === undefined
-        ? undefined
-        : { authorization: "Basic " + Buffer.from(`opencode:${info.password}`).toString("base64") },
+    headers: headers({
+      url: info.url,
+      auth: info.password === undefined ? undefined : { type: "basic", username: "opencode", password: info.password },
+    }),
   })
   const handoff = await client.experimental.persistentPty
-    .handoff({ signal: AbortSignal.timeout(timeout) })
+    .handoff({ signal: AbortSignal.timeout(Math.max(timeout, HANDOFF_TIMEOUT)) })
     .then(parse)
     .catch(async (cause: unknown) => {
       // Another caller may already have prepared and stopped this server.
       const concurrent = await read(file)
       if (concurrent !== undefined && concurrent.expiresAt > Date.now() && same(concurrent.source, info)) return
-      console.warn("Background service cannot hand off persistent terminals; shutting them down before replacement", cause)
+      console.warn(
+        "Background service cannot hand off persistent terminals; shutting them down before replacement",
+        cause,
+      )
       await client.experimental.persistentPty.shutdown({ signal: AbortSignal.timeout(timeout) }).catch(() => {})
       return null
     })

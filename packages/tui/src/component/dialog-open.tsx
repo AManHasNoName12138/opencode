@@ -1,8 +1,8 @@
 import { batch, createEffect, createMemo, createResource, createSignal, onCleanup, Show } from "solid-js"
 import type { OpenCodeEvent, SessionInfo } from "@opencode/client"
 import path from "path"
-import { useTerminalDimensions } from "@opentui/solid"
-import { dialogWidth, useDialog } from "../ui/dialog"
+import { useTerminalDimensions } from "../util/terminal-dimensions"
+import { DIALOG_LIST_INSET, dialogWidth, useDialog } from "../ui/dialog"
 import { DialogSelect, dialogSelectContentWidth, type DialogSelectRef } from "../ui/dialog-select"
 import { DialogPrompt } from "../ui/dialog-prompt"
 import { useRoute } from "../context/route"
@@ -19,6 +19,7 @@ import { truncateFilePath } from "../ui/file-path"
 import { useToast } from "../ui/toast"
 import { errorMessage } from "../util/error"
 import { stringWidth } from "../util/string-width"
+import { parseSessionID } from "@opencode/util/session-mention"
 import { withTimestampedFallback } from "@opencode/util/session-title-fallback"
 import { sessionStatusGutter } from "./dialog-session-list"
 import { Spinner } from "./spinner"
@@ -62,7 +63,7 @@ export function DialogOpen(props: { sessions: SessionInfo[]; onLoad: (sessions: 
     })
     onCleanup(unsubscribe)
     return client.api.session
-      .list({ limit: 50, order: "desc", parentID: null })
+      .list({ limit: 50, order: "desc", parentID: null, archived: false })
       .then((response) => {
         if (!closed)
           props.onLoad(
@@ -139,10 +140,7 @@ export function DialogOpen(props: { sessions: SessionInfo[]; onLoad: (sessions: 
   )
 
   const [matched] = createResource(
-    () => {
-      const value = filter().trim()
-      return /^ses_[0-9A-Za-z]{26}$/.test(value) ? value : undefined
-    },
+    () => parseSessionID(filter()),
     (sessionID) =>
       client.api.session
         .get({ sessionID })
@@ -161,7 +159,8 @@ export function DialogOpen(props: { sessions: SessionInfo[]; onLoad: (sessions: 
     const seen = new Set<string>()
     const match = matched()
     const list = [...data.session.list(), ...props.sessions, ...(match ? [match] : [])].filter((session) => {
-      if (session.parentID || seen.has(session.id)) return false
+      if ((session.parentID && session.id !== match?.id) || seen.has(session.id)) return false
+      if (session.time.archived !== undefined && session.id !== match?.id) return false
       seen.add(session.id)
       return true
     })
@@ -352,7 +351,7 @@ export function DialogOpen(props: { sessions: SessionInfo[]; onLoad: (sessions: 
             onFilter={setFilter}
             emptyView={
               <Show when={!recent.loading && !projects.loading}>
-                <box paddingLeft={4} paddingRight={4}>
+                <box paddingLeft={DIALOG_LIST_INSET} paddingRight={DIALOG_LIST_INSET}>
                   <text fg={theme.text.muted}>No recent sessions or projects</text>
                 </box>
               </Show>
@@ -418,7 +417,7 @@ export function DialogOpen(props: { sessions: SessionInfo[]; onLoad: (sessions: 
             ]}
             footerHints={[...(projectID() ? [{ title: "new worktree", label: "ctrl+n" }] : [])]}
             noMatchView={
-              <box paddingLeft={4} paddingRight={4}>
+              <box paddingLeft={DIALOG_LIST_INSET} paddingRight={DIALOG_LIST_INSET}>
                 <text fg={theme.text.muted}>
                   {projectID()
                     ? worktrees.loading
