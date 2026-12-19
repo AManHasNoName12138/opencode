@@ -4,7 +4,9 @@
 use super::view_model::{NavSession, Status};
 use crate::{App, Route};
 
-/// The agent replied after `hidden_at`: a request arrived, or activity moved on and it is no longer working.
+/// The agent replied after `hidden_at`: a request arrived, or activity moved on and it is no longer
+/// working. Activity is the session's last idle time, which only advances when an execution
+/// terminates, unlike `time.updated` which also moves on metadata updates such as permission syncs.
 pub fn replied_since(session: &NavSession, hidden_at: i64) -> bool {
     session.request_since.is_some_and(|t| t > hidden_at)
         || (session.activity > hidden_at && session.status != Status::Working)
@@ -12,6 +14,12 @@ pub fn replied_since(session: &NavSession, hidden_at: i64) -> bool {
 
 pub fn is_hidden_until_reply(session: &NavSession, hidden_at: Option<i64>) -> bool {
     hidden_at.is_some_and(|at| !replied_since(session, at))
+}
+
+/// Shows `(server, id)` in the list again, however long it was hidden for.
+pub fn unhide(s: &mut App, server: &opencode_kit::servers::ServerKey, id: &str) {
+    crate::session_menu::preferences::update(s, crate::session_menu::preferences::Kind::Hidden, server, id, false);
+    crate::session_menu::preferences::show_again(s, server, id);
 }
 
 /// Clears `hiddenUntilReply` for sessions that have replied and marks them unread unless selected.
